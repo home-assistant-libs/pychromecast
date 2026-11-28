@@ -591,6 +591,9 @@ class SocketClient(threading.Thread, CastStatusListener):
             except ChromecastConnectionClosed as exc:
                 self._force_recon = True
                 self.logger.debug("%s", exc)
+            except ConnectionResetError as exc:
+                self._force_recon = True
+                self.logger.info("Connection reset by peer: %s", exc)
             except OSError as exc:
                 self._force_recon = True
                 self.logger.error("Error reading from socket: %s", exc)
