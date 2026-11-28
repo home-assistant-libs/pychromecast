@@ -257,6 +257,39 @@ def test_read_connection_closed(socket_client: SocketClient) -> None:
     assert sock.timeout == socket_client.timeout
 
 
+@pytest.mark.parametrize(
+    ("error", "level"),
+    [
+        (ConnectionResetError("reset"), logging.INFO),
+        (OSError("read failed"), logging.ERROR),
+    ],
+)
+def test_socket_read_error_logging(
+    socket_client: SocketClient,
+    caplog: pytest.LogCaptureFixture,
+    error: OSError,
+    level: int,
+) -> None:
+    """Test read errors retain reconnect behavior and appropriate log levels."""
+    FakeSocket(socket_client)
+    with (
+        patch.object(socket_client, "_check_connection", return_value=True),
+        patch.object(
+            socket_client.selector,
+            "select",
+            return_value=[(socket_client.remote_selector_key, selectors.EVENT_READ)],
+        ),
+        patch.object(socket_client, "_read_messages", side_effect=error),
+        caplog.at_level(logging.INFO, logger="pychromecast.socket_client"),
+    ):
+        assert socket_client._run_once() == 0  # pylint: disable=protected-access
+
+    assert socket_client._force_recon  # pylint: disable=protected-access
+    assert len(caplog.records) == 1
+    assert caplog.records[0].levelno == level
+    assert str(error) in caplog.records[0].message
+
+
 def test_channel_not_open_when_connecting(socket_client: SocketClient) -> None:
     """Test a channel is not marked open when its CONNECT can't be sent.
 
