@@ -588,7 +588,7 @@ class SocketClient(threading.Thread, CastStatusListener):
                     if self.stop.is_set():
                         return 1
                 raise
-            except ChromecastConnectionClosed as exc:
+            except (ChromecastConnectionClosed, ConnectionResetError) as exc:
                 self._force_recon = True
                 self.logger.debug("%s", exc)
             except OSError as exc:
