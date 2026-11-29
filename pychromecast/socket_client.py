@@ -423,7 +423,7 @@ class SocketClient(threading.Thread, CastStatusListener):
                 tries -= 1
 
         self.stop.set()
-        self.logger.error("Failed to connect. No retries.")
+        self.logger.debug("Failed to connect. No retries.")
         raise ChromecastConnectionError("Failed to connect")
 
     def _close_socket(self) -> None:
