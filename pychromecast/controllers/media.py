@@ -316,6 +316,13 @@ class MediaStatus:
             media_data = status_data["extendedStatus"].get("media") or {}
         volume_data = status_data.get("volume", {})
 
+        # Updates only carry changed attributes, so fields are normally kept when
+        # absent. When the content itself changes, the previous item's metadata no
+        # longer applies and must not be carried over to the new one.
+        new_content_id = media_data.get("contentId")
+        if new_content_id is not None and new_content_id != self.content_id:
+            self.media_metadata = {}
+
         self.current_time = status_data.get("currentTime", self.current_time)
         self.content_id = media_data.get("contentId", self.content_id)
         self.content_type = media_data.get("contentType", self.content_type)
