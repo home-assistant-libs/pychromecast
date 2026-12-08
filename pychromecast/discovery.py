@@ -742,46 +742,6 @@ def create_zeroconf() -> zeroconf.Zeroconf:
     return zeroconf.Zeroconf(ip_version=zeroconf.IPVersion.V4Only)
 
 
-def discover_chromecasts(
-    max_devices: int | None = None,
-    timeout: float = DISCOVER_TIMEOUT,
-    zeroconf_instance: zeroconf.Zeroconf | None = None,
-    known_hosts: list[str] | None = None,
-) -> tuple[list[CastInfo], CastBrowser]:
-    """
-    Discover chromecasts on the network.
-
-    Deprecated as of February 2021, will be removed in June 2024.
-
-
-    Returns a tuple of:
-      A list of chromecast devices, or an empty list if no chromecasts were found.
-      A service browser to keep the Chromecast mDNS data updated. When updates
-      are (no longer) needed, call browser.stop_discovery().
-
-    :param zeroconf_instance: An existing zeroconf instance.
-    """
-
-    _LOGGER.info(
-        "discover_chromecasts is deprecated and will be removed in June 2024, update to use CastBrowser instead."
-    )
-
-    def add_callback(_uuid: UUID, _service: str) -> None:
-        """Called when a new chromecast has been discovered."""
-        if max_devices is not None and browser.count >= max_devices:
-            discover_complete.set()
-
-    discover_complete = threading.Event()
-    zconf = zeroconf_instance or create_zeroconf()
-    browser = CastBrowser(SimpleCastListener(add_callback), zconf, known_hosts)
-    browser.start_discovery()
-
-    # Wait for the timeout or the maximum number of devices
-    discover_complete.wait(timeout)
-
-    return (list(browser.devices.values()), browser)
-
-
 def discover_listed_chromecasts(
     friendly_names: list[str] | None = None,
     uuids: list[UUID] | None = None,
