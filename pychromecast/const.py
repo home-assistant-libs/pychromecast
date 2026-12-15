@@ -83,6 +83,7 @@ CAST_TYPES = {
     "lg wk7 thinq speaker": (CAST_TYPE_AUDIO, MF_LG),
     "marshall stanmore ii": (CAST_TYPE_AUDIO, MF_MARSHALL),
     "mitv-mssp2": (CAST_TYPE_CHROMECAST, MF_XIAOMI),
+    "oled65c37la": (CAST_TYPE_CHROMECAST, MF_LG),
     "pioneer vsx-831": (CAST_TYPE_AUDIO, MF_PIONEER),
     "pioneer vsx-1131": (CAST_TYPE_AUDIO, MF_PIONEER),
     "pioneer vsx-lx305": (CAST_TYPE_AUDIO, MF_PIONEER),
