@@ -21,7 +21,6 @@ from .discovery import (  # noqa: F401
     CastListener,  # Deprecated
     SimpleCastListener,
     create_zeroconf,
-    discover_chromecasts,
     start_discovery,
     stop_discovery,
 )
@@ -216,7 +215,7 @@ def get_chromecasts(  # pylint: disable=too-many-locals
       are (no longer) needed, call browser.stop_discovery().
 
     To only discover chromecast devices without connecting to them, use
-    discover_chromecasts instead.
+    CastBrowser instead.
 
     Parameters tries, timeout, retry_wait and blocking_app_launch controls the
     behavior of the created Chromecast instances.
@@ -237,10 +236,11 @@ def get_chromecasts(  # pylint: disable=too-many-locals
     """
     if blocking:
         # Thread blocking chromecast discovery
-        devices, browser = discover_chromecasts(
-            zeroconf_instance=zeroconf_instance,
-            known_hosts=known_hosts,
-        )
+        zconf = zeroconf_instance or create_zeroconf()
+        browser = CastBrowser(SimpleCastListener(), zconf, known_hosts)
+        browser.start_discovery()
+        threading.Event().wait(DISCOVER_TIMEOUT)
+        devices = list(browser.devices.values())
         cc_list: list[Chromecast] = []
         for device in devices:
             try:
