@@ -510,6 +510,10 @@ class Chromecast(CastStatusListener):
         """
         Disconnects the chromecast and waits for it to terminate.
 
+        This closes the client connection without explicitly stopping the
+        running receiver app or media. The receiver may still react to the
+        sender disconnecting.
+
         :param timeout: A floating point number specifying a timeout for the
                         operation in seconds (or fractions thereof). Or None
                         to block forever. Set to 0 to not block.
