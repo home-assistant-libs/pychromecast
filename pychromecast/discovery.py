@@ -15,7 +15,6 @@ import zeroconf
 
 from .const import (
     CAST_TYPE_AUDIO,
-    CAST_TYPE_CHROMECAST,
     CAST_TYPE_GROUP,
     CAST_TYPES,
     MF_GOOGLE,
@@ -27,7 +26,13 @@ from .dial import (
     get_ssl_context,
     get_host_from_zc_service_info,
 )
-from .models import ZEROCONF_ERRORS, CastInfo, HostServiceInfo, MDNSServiceInfo
+from .models import (
+    ZEROCONF_ERRORS,
+    CastInfo,
+    HostServiceInfo,
+    MDNSServiceInfo,
+    cast_type_from_capabilities,
+)
 
 DISCOVER_TIMEOUT = 5
 
@@ -47,19 +52,6 @@ def _parse_device_capabilities(value: str | None) -> CastCapability | None:
     return CastCapability(int(value))
 
 
-def _cast_type_from_capabilities(capabilities: CastCapability | None) -> str | None:
-    """Return the cast type for the capabilities, None if they don't tell."""
-    if capabilities is None:
-        return None
-    if CastCapability.VIDEO_OUT in capabilities:
-        return CAST_TYPE_CHROMECAST
-    if CastCapability.MULTIZONE_GROUP in capabilities:
-        return CAST_TYPE_GROUP
-    if CastCapability.AUDIO_OUT in capabilities:
-        return CAST_TYPE_AUDIO
-    return None
-
-
 def _cast_type_from_model_or_capabilities(
     port: int, model_name: str, capabilities: CastCapability | None
 ) -> tuple[str | None, str | None]:
@@ -72,7 +64,7 @@ def _cast_type_from_model_or_capabilities(
         return CAST_TYPE_GROUP, MF_GOOGLE
     cast_type, manufacturer = CAST_TYPES.get(model_name.lower(), (None, None))
     if cast_type is None:
-        cast_type = _cast_type_from_capabilities(capabilities)
+        cast_type = cast_type_from_capabilities(capabilities)
     return cast_type, manufacturer
 
 

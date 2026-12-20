@@ -7,6 +7,7 @@ import abc
 from collections.abc import Callable
 from dataclasses import dataclass
 from functools import partial
+from uuid import UUID
 
 from ..const import (
     CAST_TYPE_AUDIO,
@@ -16,6 +17,7 @@ from ..const import (
     REQUEST_ID,
     REQUEST_TIMEOUT,
     SESSION_ID,
+    CastCapability,
 )
 from ..generated.cast_channel_pb2 import (  # pylint: disable=no-name-in-module
     CastMessage,
@@ -27,11 +29,14 @@ APP_ID = "appId"
 ERROR_REASON = "reason"
 
 NS_RECEIVER = "urn:x-cast:com.google.cast.receiver"
+NS_RECEIVER_DISCOVERY = "urn:x-cast:com.google.cast.receiver.discovery"
 
 TYPE_GET_STATUS = "GET_STATUS"
 TYPE_RECEIVER_STATUS = "RECEIVER_STATUS"
 TYPE_LAUNCH = "LAUNCH"
 TYPE_LAUNCH_ERROR = "LAUNCH_ERROR"
+TYPE_GET_DEVICE_INFO = "GET_DEVICE_INFO"
+TYPE_DEVICE_INFO = "DEVICE_INFO"
 
 LAUNCH_CANCELLED = "CANCELLED"
 
@@ -81,6 +86,44 @@ class LaunchErrorListener(abc.ABC):
     @abc.abstractmethod
     def new_launch_error(self, status: LaunchFailure) -> None:
         """Launch error."""
+
+
+@dataclass(frozen=True)
+class DeviceInfo:
+    """The device info of a cast device or group."""
+
+    friendly_name: str | None
+    model_name: str | None
+    capabilities: CastCapability | None
+    # The UUID of the device, or of the group on a group's endpoint
+    device_id: UUID | None = None
+
+
+def parse_device_info(data: dict) -> DeviceInfo | None:
+    """Return the device info of a DEVICE_INFO reply, None if it is not one."""
+    if data.get(MESSAGE_TYPE) != TYPE_DEVICE_INFO:
+        return None
+    capabilities = data.get("deviceCapabilities")
+    friendly_name = data.get("friendlyName")
+    model_name = data.get("deviceModel")
+    return DeviceInfo(
+        friendly_name if isinstance(friendly_name, str) else None,
+        model_name if isinstance(model_name, str) else None,
+        CastCapability(capabilities)
+        if isinstance(capabilities, int) and not isinstance(capabilities, bool)
+        else None,
+        _parse_uuid(data.get("deviceId")),
+    )
+
+
+def _parse_uuid(value: object) -> UUID | None:
+    """Return value as a UUID, None if it isn't one."""
+    if not isinstance(value, str):
+        return None
+    try:
+        return UUID(value)
+    except ValueError:
+        return None
 
 
 class ReceiverController(BaseController):

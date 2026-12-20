@@ -330,10 +330,9 @@ class Chromecast(CastStatusListener):
                   The zeroconf instance may be obtained from the browser returned by
                   pychromecast.start_discovery().
     :param device_auth: Authenticate the device on every connect, and don't talk to
-                        a device which is not genuine, or whose certificate is not
-                        for cast_info.uuid. A cast group is only checked to
-                        be served by a genuine device. Set to False to talk to
-                        any device, the device's identity is then not
+                        a device which is not genuine, or which is not the device
+                        or cast group with cast_info.uuid. Set to False to talk
+                        to any device, the device's identity is then not
                         verified.
     """
 
@@ -368,9 +367,9 @@ class Chromecast(CastStatusListener):
             retry_wait=retry_wait,
             services=cast_info.services,
             zconf=zconf,
-            device_auth=DeviceAuthSettings(
-                enabled=device_auth, expected_uuid=cast_info.uuid
-            ),
+            device_auth=DeviceAuthSettings(expected_uuid=cast_info.uuid)
+            if device_auth
+            else None,
         )
 
         receiver_controller = self.socket_client.receiver_controller

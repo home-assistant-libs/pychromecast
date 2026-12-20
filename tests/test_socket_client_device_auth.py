@@ -12,6 +12,7 @@ from struct import unpack
 import threading
 import time
 from typing import Any
+import contextlib
 from contextlib import ExitStack
 from unittest.mock import MagicMock, Mock, patch
 from uuid import UUID
@@ -34,7 +35,13 @@ from device_auth_helpers import (
 )
 
 from pychromecast.controllers.heartbeat import NS_HEARTBEAT
-from pychromecast.controllers.receiver import NS_RECEIVER, CastStatus
+from pychromecast.const import CastCapability
+from pychromecast.controllers.receiver import (
+    NS_RECEIVER,
+    NS_RECEIVER_DISCOVERY,
+    CastStatus,
+    DeviceInfo,
+)
 from pychromecast.device_auth import (
     NS_DEVICE_AUTH,
     DeviceAuthResult,
@@ -72,7 +79,6 @@ VERIFIED = DeviceAuthResult(
     trust_root="Test Root CA",
     tls_cert_cn=str(TEST_UUID),
     uuid_checked=True,
-    hash_algorithm="sha256",
 )
 
 
@@ -99,13 +105,18 @@ class StatusRecorder(ConnectionStatusListener):
         return [status.status for status in self.statuses]
 
 
-def _connect(client: SocketClient) -> DeviceAuthResult:
-    """Connect, return the device auth result of the connected status."""
+def _connect_status(client: SocketClient) -> ConnectionStatus:
+    """Connect, return the connected status."""
     recorder = StatusRecorder()
     client.register_connection_listener(recorder)
     client.initialize_connection()
     assert recorder.statuses[-1].status == CONNECTION_STATUS_CONNECTED
-    result = recorder.statuses[-1].device_auth
+    return recorder.statuses[-1]
+
+
+def _connect(client: SocketClient) -> DeviceAuthResult:
+    """Connect, return the device auth result of the connected status."""
+    result = _connect_status(client).device_auth
     assert result is not None
     return result
 
@@ -141,9 +152,9 @@ def make_client_fixture() -> Generator[Callable[..., SocketClient]]:
             "retry_wait": 0.01,
             "services": {HostServiceInfo("192.0.2.1", 8009)},
             "zconf": None,
-            "device_auth": DeviceAuthSettings(
-                enabled=auth_enabled, expected_uuid=expected_uuid
-            ),
+            "device_auth": DeviceAuthSettings(expected_uuid=expected_uuid)
+            if auth_enabled
+            else None,
         }
         options.update(kwargs)
         if trust_roots is not None:
@@ -200,6 +211,7 @@ def fake_tls_fixture() -> Generator[FakeTLS]:
     with (
         patch("socket.create_connection"),
         patch("ssl.SSLContext", return_value=fake.context),
+        patch.object(SocketClient, "_query_device_info", return_value=None),
     ):
         yield fake
     fake.close()
@@ -263,13 +275,11 @@ def test_auth_runs_before_register_and_connect(
         "register",
         "update_status",
     ]
-    auth.assert_called_once_with(
-        fake_tls.tls_sockets[0], expected_uuid=TEST_UUID, timeout=5
-    )
+    auth.assert_called_once_with(fake_tls.tls_sockets[0], timeout=5)
     assert client.socket is fake_tls.tls_sockets[0]
     assert recorder.statuses[-1].status == CONNECTION_STATUS_CONNECTED
-    assert recorder.statuses[-1].device_auth is VERIFIED
-    assert recorder.statuses[-1].device_auth is VERIFIED
+    assert recorder.statuses[-1].device_auth == VERIFIED
+    assert recorder.statuses[-1].device_auth == VERIFIED
 
 
 @pytest.mark.usefixtures("fake_tls")
@@ -387,7 +397,6 @@ def _mismatch(cn: UUID = OTHER_UUID) -> DeviceAuthResult:
         device_cert_subject="CN=LEADER",
         trust_root="Test Root CA",
         tls_cert_cn=str(cn),
-        hash_algorithm="sha256",
     )
 
 
@@ -483,15 +492,15 @@ def test_opt_out_skips_handshake(
         patch.object(client.receiver_controller, "update_status") as update_status,
         patch.object(client.heartbeat_controller, "ping"),
     ):
-        result = _connect(client)
+        status = _connect_status(client)
     auth.assert_not_called()
     update_status.assert_called_once()
     assert client.is_connected
-    assert result.status is DeviceAuthStatus.DISABLED
+    assert status.device_auth is None
 
 
-def test_default_is_enabled() -> None:
-    """Test device authentication is enabled by default."""
+def test_default_is_disabled() -> None:
+    """Test SocketClient doesn't authenticate the device by default."""
     client = SocketClient(
         cast_type="cast",
         tries=1,
@@ -501,9 +510,7 @@ def test_default_is_enabled() -> None:
         zconf=None,
     )
     try:
-        assert client.device_auth == DeviceAuthSettings()
-        assert client.device_auth.enabled
-        assert client.device_auth.expected_uuid is None
+        assert client.device_auth is None
     finally:
         _close_client(client)
 
@@ -565,9 +572,12 @@ class FakeReceiver(TLSServer):
         tmp_path: Path,
         mode: str = "genuine",
         tls_cn: str = str(TEST_UUID),
+        group_uuid: UUID | None = None,
     ) -> None:
         self.pki = pki
         self.mode = mode
+        self.tls_cn = tls_cn
+        self.group_uuid = group_uuid
         self.tls_cert = make_tls_cert(tls_cn, pki.tls_key)
         # The messages received, per connection
         self.connections: list[list[CastMessage]] = []
@@ -606,6 +616,23 @@ class FakeReceiver(TLSServer):
         if self.mode == "status_first":
             return [_receiver_status(), reply]
         return [reply]
+
+    def _device_info(self, request_id: int) -> CastMessage:
+        if self.group_uuid is None:
+            device_id = self.tls_cn
+            capabilities = CastCapability.AUDIO_OUT
+        else:
+            device_id = str(self.group_uuid)
+            capabilities = CastCapability.AUDIO_OUT | CastCapability.MULTIZONE_GROUP
+        return _json_message(
+            NS_RECEIVER_DISCOVERY,
+            {
+                "type": "DEVICE_INFO",
+                "requestId": request_id,
+                "deviceId": device_id,
+                "deviceCapabilities": int(capabilities),
+            },
+        )
 
     def handle(self, tls: ssl.SSLSocket) -> None:
         messages: list[CastMessage] = []
@@ -647,6 +674,12 @@ class FakeReceiver(TLSServer):
         data = json.loads(message.payload_utf8 or "{}")
         if message.namespace == NS_RECEIVER and data.get("type") == "GET_STATUS":
             tls.sendall(frame(_receiver_status(data.get("requestId", 0))))
+        elif (
+            message.namespace == NS_RECEIVER_DISCOVERY
+            and data.get("type") == "GET_DEVICE_INFO"
+            and self.mode != "no_device_info"
+        ):
+            tls.sendall(frame(self._device_info(data.get("requestId", 0))))
         elif message.namespace == NS_HEARTBEAT and data.get("type") == "PING":
             tls.sendall(frame(_json_message(NS_HEARTBEAT, {"type": "PONG"})))
         return True
@@ -804,7 +837,6 @@ def test_e2e_genuine_threaded(
         ("silent", {}, DeviceAuthStatus.NO_REPLY),
         ("close", {}, DeviceAuthStatus.CONNECTION_CLOSED),
         ("expired_ica", {}, DeviceAuthStatus.CERT_EXPIRED),
-        ("genuine", {"tls_cn": str(OTHER_UUID)}, DeviceAuthStatus.UUID_MISMATCH),
     ],
 )
 def test_e2e_rejected(
@@ -863,10 +895,10 @@ def test_e2e_opt_out_talks_to_fake(
     """Test opting out connects to a device which would fail authentication."""
     receiver = receiver_factory("wrong_sig")
     client = _e2e_client(make_client, pki, receiver.port, auth_enabled=False)
-    result = _connect(client)
+    status = _connect_status(client)
 
     assert client.is_connected
-    assert result.status is DeviceAuthStatus.DISABLED
+    assert status.device_auth is None
     _wait_for(
         lambda: len(receiver.connections) == 1 and len(receiver.connections[0]) >= 1
     )
@@ -946,15 +978,56 @@ def test_e2e_group_served_by_genuine_leader(
     receiver_factory: Callable[..., FakeReceiver],
     pki: TestPKI,
 ) -> None:
-    """Test a group served by a genuine device with another UUID is accepted."""
-    receiver = receiver_factory(tls_cn=str(OTHER_UUID))
-    client = _e2e_client(make_client, pki, receiver.port, cast_type="group")
+    """Test a group is accepted by the UUID its genuine leader reports for it."""
+    receiver = receiver_factory(tls_cn=str(OTHER_UUID), group_uuid=TEST_UUID)
+    client = _e2e_client(make_client, pki, receiver.port)
     result = _connect(client)
 
     assert client.is_connected
     assert result.verified
-    assert not result.uuid_checked
+    assert result.uuid_checked
     assert result.tls_cert_cn == str(OTHER_UUID)
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "detail"),
+    [
+        ({"tls_cn": str(OTHER_UUID)}, "does not match the expected UUID"),
+        (
+            {"tls_cn": str(TEST_UUID), "group_uuid": OTHER_UUID},
+            f"it serves the group {OTHER_UUID}",
+        ),
+        (
+            {"tls_cn": str(OTHER_UUID), "mode": "no_device_info"},
+            "does not match the expected UUID",
+        ),
+    ],
+)
+def test_e2e_wrong_identity(
+    make_client: Callable[..., SocketClient],
+    receiver_factory: Callable[..., FakeReceiver],
+    pki: TestPKI,
+    kwargs: dict,
+    detail: str,
+) -> None:
+    """Test a genuine device or group with another UUID is only queried."""
+    receiver = receiver_factory(**kwargs)
+    client = _e2e_client(make_client, pki, receiver.port)
+    with (
+        patch("pychromecast.socket_client.DEVICE_AUTH_TIMEOUT", 0.5),
+        pytest.raises(DeviceAuthenticationError) as err,
+    ):
+        client.initialize_connection()
+
+    assert err.value.result.status is DeviceAuthStatus.UUID_MISMATCH
+    assert detail in err.value.result.detail
+    receiver.wait_idle()
+    messages = receiver.connections[0]
+    assert _is_challenge(messages[0])
+    assert [message.namespace for message in messages[1:]] == [
+        NS_CONNECTION,
+        NS_RECEIVER_DISCOVERY,
+    ]
 
 
 @pytest.mark.usefixtures("fake_tls")
@@ -1000,8 +1073,10 @@ def test_e2e_group_not_genuine(
     pki: TestPKI,
 ) -> None:
     """Test a group endpoint which is not genuine is refused."""
-    receiver = receiver_factory("wrong_sig", tls_cn=str(OTHER_UUID))
-    client = _e2e_client(make_client, pki, receiver.port, cast_type="group")
+    receiver = receiver_factory(
+        "wrong_sig", tls_cn=str(OTHER_UUID), group_uuid=TEST_UUID
+    )
+    client = _e2e_client(make_client, pki, receiver.port)
     with pytest.raises(DeviceAuthenticationError) as err:
         client.initialize_connection()
 
@@ -1020,7 +1095,7 @@ def test_setup_failure_after_auth_is_not_auth_failure(
     caplog: pytest.LogCaptureFixture,
     auth_enabled: bool,
 ) -> None:
-    """Test a failure after DISABLED or VERIFIED ends with the generic error."""
+    """Test a failure after disabled or verified auth ends with the generic error."""
     client = make_client(auth_enabled=auth_enabled)
     with (
         patch("pychromecast.socket_client.authenticate", return_value=VERIFIED),
@@ -1112,8 +1187,12 @@ def test_e2e_disconnect_during_challenge(
         client, lambda: bool(receiver.connections and receiver.connections[0])
     )
     receiver.wait_idle()
-    assert len(receiver.connections[0]) == 1
-    assert _is_challenge(receiver.connections[0][0])
+    messages = receiver.connections[0]
+    assert _is_challenge(messages[0])
+    assert [message.namespace for message in messages[1:]] == [
+        NS_CONNECTION,
+        NS_RECEIVER_DISCOVERY,
+    ]
 
 
 def test_e2e_disconnect_during_handshake_opted_out(
@@ -1198,22 +1277,60 @@ def test_first_auth_failure_warns(
 # Wiring of authenticate_endpoint and of the logging
 
 
+DEVICE = DeviceInfo(None, None, CastCapability.AUDIO_OUT, TEST_UUID)
+GROUP = DeviceInfo(
+    None, None, CastCapability.AUDIO_OUT | CastCapability.MULTIZONE_GROUP, OTHER_UUID
+)
+
+
 @pytest.mark.usefixtures("connect_patches", "fake_tls")
 @pytest.mark.parametrize(
-    ("cast_type", "expected_uuid"), [("cast", TEST_UUID), ("group", None)]
+    ("device_info", "expected_uuid", "status"),
+    [
+        # The TLS certificate of VERIFIED is for TEST_UUID
+        (DEVICE, TEST_UUID, DeviceAuthStatus.VERIFIED),
+        (DEVICE, OTHER_UUID, DeviceAuthStatus.UUID_MISMATCH),
+        (None, TEST_UUID, DeviceAuthStatus.VERIFIED),
+        (None, OTHER_UUID, DeviceAuthStatus.UUID_MISMATCH),
+        # A group is checked by the UUID its leader reports for it
+        (GROUP, OTHER_UUID, DeviceAuthStatus.VERIFIED),
+        (GROUP, TEST_UUID, DeviceAuthStatus.UUID_MISMATCH),
+    ],
 )
-def test_group_uuid_not_checked(
+def test_identity(
     make_client: Callable[..., SocketClient],
-    cast_type: str,
-    expected_uuid: UUID | None,
+    device_info: DeviceInfo | None,
+    expected_uuid: UUID,
+    status: DeviceAuthStatus,
 ) -> None:
-    """Test a group is only checked to be served by a genuine device."""
-    client = make_client(cast_type=cast_type)
-    with patch(
-        "pychromecast.socket_client.authenticate", return_value=VERIFIED
-    ) as auth:
+    """Test the identity of a device or group is checked."""
+    client = make_client(expected_uuid=expected_uuid)
+    recorder = StatusRecorder()
+    client.register_connection_listener(recorder)
+    with (
+        patch("pychromecast.socket_client.authenticate", return_value=VERIFIED),
+        patch.object(client, "_query_device_info", return_value=device_info),
+        contextlib.suppress(DeviceAuthenticationError),
+    ):
         client.initialize_connection()
-    assert auth.call_args.kwargs["expected_uuid"] == expected_uuid
+    result = recorder.statuses[-1].device_auth
+    assert result is not None
+    assert result.status is status
+
+
+@pytest.mark.usefixtures("connect_patches", "fake_tls")
+def test_identity_not_checked_without_uuid(
+    make_client: Callable[..., SocketClient],
+) -> None:
+    """Test the device is not queried without an expected UUID."""
+    client = make_client(expected_uuid=None)
+    with (
+        patch("pychromecast.socket_client.authenticate", return_value=VERIFIED),
+        patch.object(client, "_query_device_info") as query,
+    ):
+        result = _connect(client)
+    query.assert_not_called()
+    assert result == VERIFIED
 
 
 @pytest.mark.usefixtures("connect_patches", "fake_tls")

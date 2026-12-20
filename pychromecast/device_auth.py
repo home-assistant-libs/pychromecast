@@ -30,14 +30,15 @@ These checks are performed, in this order:
 - the TLS certificate is valid now, for at most four more days, and the device
   certificate and the intermediates are valid now. These checks come after the
   signature, so only a genuine device can fail for a reason blamed on the
-  clock;
-- if an expected UUID is given, the common name of the TLS certificate is that
-  UUID. Cast devices put their UUID there, and the signature covers the TLS
-  certificate, so a genuine device can't claim another device's UUID.
+  clock.
 
-A cast group is served by its current leader, whose TLS certificate names the
-leader, not the group, and nothing the leader sends names the group. A group is
-only checked to be served by a genuine device, not by which one.
+The identity of a genuine device is checked separately. check_identity checks
+the common name of the TLS certificate is the expected UUID. Cast devices put
+their UUID there, and the signature covers the TLS certificate, so a genuine
+device can't claim another device's UUID. A cast group is served by its current
+leader, whose TLS certificate names the leader, so check_group_identity instead
+checks the UUID the leader reports for the group over the authenticated
+connection.
 
 The checks don't bind the connection to a port of the device: the TLS
 certificate and the signature are the same on every port of a device. A device
@@ -68,7 +69,6 @@ from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
-from struct import pack, unpack
 from uuid import UUID
 
 from cryptography import x509
@@ -79,6 +79,7 @@ from cryptography.x509.oid import NameOID, SignatureAlgorithmOID
 from google.protobuf.message import DecodeError
 
 from .device_auth_roots import CAST_ROOT_CA_PEM, EUREKA_ROOT_CA_PEM
+from .framing import ConnectionClosed, read_message, write_message
 
 # pylint: disable-next=no-name-in-module
 from .generated.cast_channel_pb2 import (
@@ -100,8 +101,6 @@ NONCE_LENGTH = 16
 DEVICE_AUTH_TIMEOUT = 10.0
 # The longest a TLS certificate may remain valid, as in Open Screen
 MAX_TLS_CERT_REMAINING_VALIDITY = timedelta(days=4)
-# Largest message accepted, as in Chromium
-MAX_MESSAGE_SIZE = 65536
 # Most intermediate certificates accepted in a reply
 MAX_INTERMEDIATES = 8
 # Most certificate signatures checked while building a path
@@ -137,8 +136,6 @@ class DeviceAuthStatus(StrEnum):
 
     # The device is genuine
     VERIFIED = "verified"
-    # Device authentication was disabled, nothing was checked
-    DISABLED = "disabled"
     # The device did not reply in time
     NO_REPLY = "no_reply"
     # The device closed the connection before replying
@@ -228,8 +225,6 @@ class DeviceAuthResult:
     tls_cert_cn: str | None = None
     # True if the TLS certificate was checked against the expected UUID
     uuid_checked: bool = False
-    # Hash algorithm of the reply's signature, "sha256" or "sha1"
-    hash_algorithm: str | None = None
 
     @property
     def verified(self) -> bool:
@@ -264,30 +259,19 @@ class DeviceAuthResult:
             return f"{self.status} ({self.detail})"
         return self.detail
 
-    @property
-    def tls_cert_uuid(self) -> UUID | None:
-        """Return the common name of the TLS certificate as a UUID, if it is one."""
-        if self.tls_cert_cn is None:
-            return None
-        try:
-            return UUID(self.tls_cert_cn)
-        except ValueError:
-            return None
-
 
 @dataclass(frozen=True)
 class DeviceAuthSettings:
     """How a socket client authenticates the device it connects to.
 
-    :param enabled: Authenticate the device on every connect, and don't talk to
-                    a device which is not genuine. If False, any device is
-                    talked to and its identity is not verified.
-    :param expected_uuid: The UUID of the device. If set, a device whose TLS
-                          certificate is for another UUID fails authentication.
-                          None to not check the identity, as for a cast group.
+    The device is authenticated on every connect, and a device which is not
+    genuine is not talked to.
+
+    :param expected_uuid: The UUID of the device or cast group. If set, a device
+                          or group with another UUID fails authentication. None
+                          to not check the identity.
     """
 
-    enabled: bool = True
     expected_uuid: UUID | None = None
 
 
@@ -338,6 +322,16 @@ def _common_name(name: x509.Name) -> str | None:
         if isinstance(attribute.value, str):
             return attribute.value
     return None
+
+
+def _as_uuid(value: str | None) -> UUID | None:
+    """Return value as a UUID, None if it isn't one."""
+    if value is None:
+        return None
+    try:
+        return UUID(value)
+    except ValueError:
+        return None
 
 
 def _subject(cert: x509.Certificate) -> str:
@@ -422,37 +416,6 @@ def _response_hash(response: AuthResponse) -> hashes.HashAlgorithm:
     return hash_factory()
 
 
-def _parse_tls_cert(peer_cert_der: bytes | None) -> x509.Certificate:
-    """Parse the TLS certificate."""
-    status = DeviceAuthStatus.TLS_CERT_MALFORMED
-    if peer_cert_der is None:
-        raise _AuthFailure(status, "the device did not present a TLS certificate")
-    return _parse_cert(peer_cert_der, status, "TLS certificate")
-
-
-def _check_tls_cert_validity(cert: x509.Certificate, now: datetime) -> None:
-    """Check the TLS certificate is valid now, for at most a few more days."""
-    status = DeviceAuthStatus.TLS_CERT_INVALID
-    if now < cert.not_valid_before_utc:
-        raise _AuthFailure(
-            status,
-            "TLS certificate is not valid before "
-            f"{cert.not_valid_before_utc.isoformat()}, check the system clock",
-        )
-    if cert.not_valid_after_utc < now:
-        raise _AuthFailure(
-            status,
-            f"TLS certificate expired at {cert.not_valid_after_utc.isoformat()}, "
-            "check the system clock",
-        )
-    if cert.not_valid_after_utc > now + MAX_TLS_CERT_REMAINING_VALIDITY:
-        raise _AuthFailure(
-            status,
-            f"TLS certificate is valid until {cert.not_valid_after_utc.isoformat()}, "
-            "too far in the future, check the system clock",
-        )
-
-
 def _signed_by(child: x509.Certificate, issuer: x509.Certificate) -> bool:
     """Return True if issuer's key signed child.
 
@@ -534,20 +497,36 @@ def _check_rsa_key(cert: x509.Certificate, what: str) -> None:
         )
 
 
-def _check_validity(cert: x509.Certificate, what: str, now: datetime) -> None:
+def _check_validity(
+    cert: x509.Certificate,
+    what: str,
+    now: datetime,
+    status: DeviceAuthStatus = DeviceAuthStatus.CERT_EXPIRED,
+) -> None:
     """Check the certificate is valid now."""
     if now < cert.not_valid_before_utc:
         raise _AuthFailure(
-            DeviceAuthStatus.CERT_EXPIRED,
+            status,
             f"{what} {_subject(cert)} is not valid before "
             f"{cert.not_valid_before_utc.isoformat()}",
         )
     if cert.not_valid_after_utc < now:
         raise _AuthFailure(
-            DeviceAuthStatus.CERT_EXPIRED,
+            status,
             f"{what} {_subject(cert)} expired at "
-            f"{cert.not_valid_after_utc.isoformat()}, "
-            "a firmware update of the device may fix this",
+            f"{cert.not_valid_after_utc.isoformat()}",
+        )
+
+
+def _check_tls_cert_validity(cert: x509.Certificate, now: datetime) -> None:
+    """Check the TLS certificate is valid now, for at most a few more days."""
+    status = DeviceAuthStatus.TLS_CERT_INVALID
+    _check_validity(cert, "TLS certificate", now, status)
+    if cert.not_valid_after_utc > now + MAX_TLS_CERT_REMAINING_VALIDITY:
+        raise _AuthFailure(
+            status,
+            f"TLS certificate {_subject(cert)} is valid until "
+            f"{cert.not_valid_after_utc.isoformat()}, too far in the future",
         )
 
 
@@ -685,8 +664,7 @@ def _usable_path(
 def _verify(
     reply: CastMessage,
     nonce: bytes,
-    peer_cert_der: bytes | None,
-    expected_uuid: UUID | None,
+    peer_cert_der: bytes,
     roots: Sequence[x509.Certificate],
     now: datetime,
 ) -> DeviceAuthResult:
@@ -697,8 +675,9 @@ def _verify(
     """
     response = _parse_response(reply, nonce)
     hash_algorithm = _response_hash(response)
-    tls_cert = _parse_tls_cert(peer_cert_der)
-    assert peer_cert_der is not None  # Checked by _parse_tls_cert
+    tls_cert = _parse_cert(
+        peer_cert_der, DeviceAuthStatus.TLS_CERT_MALFORMED, "TLS certificate"
+    )
     paths = _candidate_chain_paths(response, roots)
     # All paths start with the device certificate, which signed the reply
     leaf = paths[0][0]
@@ -707,18 +686,21 @@ def _verify(
     _check_tls_cert_validity(tls_cert, now)
     path = _usable_path(paths, now)
 
-    result = DeviceAuthResult(
+    return DeviceAuthResult(
         DeviceAuthStatus.VERIFIED,
         "device is genuine",
         device_cert_subject=_subject(leaf),
         trust_root=_common_name(path[-1].subject),
         tls_cert_cn=_common_name(tls_cert.subject),
-        hash_algorithm=hash_algorithm.name,
     )
-    # The identity is checked last, a mismatch means the device is genuine
-    if expected_uuid is None:
+
+
+def check_identity(result: DeviceAuthResult, expected_uuid: UUID) -> DeviceAuthResult:
+    """Check a genuine device's TLS certificate is for the expected UUID."""
+    if not result.verified:
         return result
-    if result.tls_cert_uuid is None:
+    tls_cert_uuid = _as_uuid(result.tls_cert_cn)
+    if tls_cert_uuid is None:
         return replace(
             result,
             status=DeviceAuthStatus.UUID_MISMATCH,
@@ -727,7 +709,7 @@ def _verify(
                 f"expected {expected_uuid}"
             ),
         )
-    if result.tls_cert_uuid != expected_uuid:
+    if tls_cert_uuid != expected_uuid:
         return replace(
             result,
             status=DeviceAuthStatus.UUID_MISMATCH,
@@ -739,22 +721,38 @@ def _verify(
     return replace(result, uuid_checked=True)
 
 
+def check_group_identity(
+    result: DeviceAuthResult, group_uuid: UUID | None, expected_uuid: UUID
+) -> DeviceAuthResult:
+    """Check a genuine device serves the expected cast group.
+
+    group_uuid is the UUID the device reports for the group it serves, over the
+    authenticated connection.
+    """
+    if not result.verified:
+        return result
+    if group_uuid != expected_uuid:
+        return replace(
+            result,
+            status=DeviceAuthStatus.UUID_MISMATCH,
+            detail=f"it serves the group {group_uuid}, not {expected_uuid}",
+        )
+    return replace(result, uuid_checked=True)
+
+
 def verify_auth_reply(
     reply: CastMessage,
     *,
     nonce: bytes,
-    peer_cert_der: bytes | None,
-    expected_uuid: UUID | None,
+    peer_cert_der: bytes,
     trust_roots: Sequence[x509.Certificate] | None = None,
     now: datetime | None = None,
 ) -> DeviceAuthResult:
-    """Verify the reply to a challenge.
+    """Verify the reply to a challenge, the device is genuine if it's verified.
 
     :param reply: The first message received after sending the challenge.
     :param nonce: The nonce sent in the challenge.
     :param peer_cert_der: The DER encoded TLS certificate of the device.
-    :param expected_uuid: The UUID the TLS certificate must be for, or None to
-                          not check it.
     :param trust_roots: The trusted roots, None for the bundled Cast roots.
     :param now: The current time, None to use the system clock.
 
@@ -765,7 +763,7 @@ def verify_auth_reply(
     if now is None:
         now = datetime.now(UTC)
     try:
-        return _verify(reply, nonce, peer_cert_der, expected_uuid, trust_roots, now)
+        return _verify(reply, nonce, peer_cert_der, trust_roots, now)
     except _AuthFailure as failure:
         return failure.result()
     except ExceptionGroup as group:
@@ -782,55 +780,9 @@ def verify_auth_reply(
         )
 
 
-def _recv_exact(sock: ssl.SSLSocket, size: int, deadline: float) -> bytes:
-    """Receive exactly size bytes before the deadline."""
-    data = b""
-    while len(data) < size:
-        timeout = deadline - time.monotonic()
-        if timeout <= 0:
-            raise _AuthFailure(DeviceAuthStatus.NO_REPLY, "timed out waiting for reply")
-        sock.settimeout(timeout)
-        try:
-            chunk = sock.recv(size - len(data))
-        except TimeoutError as err:
-            raise _AuthFailure(
-                DeviceAuthStatus.NO_REPLY, "timed out waiting for reply"
-            ) from err
-        except ssl.SSLEOFError as err:
-            raise _AuthFailure(
-                DeviceAuthStatus.CONNECTION_CLOSED,
-                "connection closed before the reply was received",
-            ) from err
-        if not chunk:
-            raise _AuthFailure(
-                DeviceAuthStatus.CONNECTION_CLOSED,
-                "connection closed before the reply was received",
-            )
-        data += chunk
-    return data
-
-
-def _recv_frame(sock: ssl.SSLSocket, deadline: float) -> CastMessage:
-    """Receive one message before the deadline."""
-    (length,) = unpack(">I", _recv_exact(sock, 4, deadline))
-    if length == 0 or length > MAX_MESSAGE_SIZE:
-        raise _AuthFailure(
-            DeviceAuthStatus.MALFORMED_REPLY, f"invalid message length {length}"
-        )
-    message = CastMessage()
-    try:
-        message.ParseFromString(_recv_exact(sock, length, deadline))
-    except DecodeError as err:
-        raise _AuthFailure(
-            DeviceAuthStatus.MALFORMED_REPLY, f"message can't be parsed: {err}"
-        ) from err
-    return message
-
-
 def authenticate(
     sock: ssl.SSLSocket,
     *,
-    expected_uuid: UUID | None,
     timeout: float = DEVICE_AUTH_TIMEOUT,
     trust_roots: Sequence[x509.Certificate] | None = None,
     now: datetime | None = None,
@@ -838,14 +790,11 @@ def authenticate(
     """Authenticate the device on a newly connected TLS socket.
 
     Sends the challenge and waits for exactly one message, which must be the
-    reply. Nothing else is sent.
+    reply. Nothing else is sent. The result is verified if the device is
+    genuine, its identity is checked by check_identity.
 
     Returns a result for every authentication outcome, including no reply and
     the connection being closed. Other network errors are raised as OSError.
-
-    Data received after the reply stays buffered in the SSL socket. It is not
-    lost, but the socket client only reads it, through pending(), once the
-    selector reports more data, for example the device's next message.
     """
     peer_cert_der = sock.getpeercert(binary_form=True)
     if peer_cert_der is None:
@@ -855,22 +804,25 @@ def authenticate(
             "the device did not present a TLS certificate",
         )
     nonce = secrets.token_bytes(NONCE_LENGTH)
-    challenge = build_challenge(nonce)
     deadline = time.monotonic() + timeout
-    sock.sendall(pack(">I", challenge.ByteSize()) + challenge.SerializeToString())
-    # _recv_exact changes the socket's timeout
-    socket_timeout = sock.gettimeout()
+    write_message(sock, build_challenge(nonce))
     try:
-        reply = _recv_frame(sock, deadline)
-    except _AuthFailure as failure:
-        return failure.result()
-    finally:
-        sock.settimeout(socket_timeout)
+        reply = read_message(sock, deadline)
+    except TimeoutError:
+        return DeviceAuthResult(
+            DeviceAuthStatus.NO_REPLY, "timed out waiting for reply"
+        )
+    except ConnectionClosed:
+        return DeviceAuthResult(
+            DeviceAuthStatus.CONNECTION_CLOSED,
+            "connection closed before the reply was received",
+        )
+    except ValueError as err:
+        return DeviceAuthResult(DeviceAuthStatus.MALFORMED_REPLY, str(err))
     return verify_auth_reply(
         reply,
         nonce=nonce,
         peer_cert_der=peer_cert_der,
-        expected_uuid=expected_uuid,
         trust_roots=trust_roots,
         now=now,
     )
