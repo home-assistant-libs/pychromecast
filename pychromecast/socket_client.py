@@ -67,8 +67,7 @@ CONNECTION_STATUS_DISCONNECTED = "DISCONNECTED"
 CONNECTION_STATUS_FAILED = "FAILED"
 # Failed to resolve service name
 CONNECTION_STATUS_FAILED_RESOLVE = "FAILED_RESOLVE"
-# The device failed device authentication and was not talked to, the result is
-# in ConnectionStatus.device_auth.
+# The device failed device authentication
 CONNECTION_STATUS_FAILED_AUTH = "FAILED_AUTH"
 # The socket connection was lost and needs to be retried
 CONNECTION_STATUS_LOST = "LOST"
