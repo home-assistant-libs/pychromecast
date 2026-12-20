@@ -368,6 +368,10 @@ class SocketClient(threading.Thread, CastStatusListener):
                 except OSError, NotConnected:
                     self.connecting = True
                     self._close_socket()
+                    if self.stop.is_set():
+                        raise PyChromecastStopped(
+                            "Socket client's thread is stopped."
+                        ) from None
                     self._report_connection_status(
                         ConnectionStatus(
                             CONNECTION_STATUS_FAILED,
@@ -398,7 +402,7 @@ class SocketClient(threading.Thread, CastStatusListener):
             if tries and not waiting:
                 tries -= 1
 
-        self.logger.error("Failed to connect. No retries.")
+        self.logger.debug("Failed to connect. No retries.")
         raise ChromecastConnectionError("Failed to connect")
 
     def _backoff(self, service: HostServiceInfo | MDNSServiceInfo) -> None:
@@ -525,7 +529,7 @@ class SocketClient(threading.Thread, CastStatusListener):
                 except PyChromecastStopped:
                     return
 
-                except ChromecastConnectionClosed as exc:
+                except (ChromecastConnectionClosed, ConnectionResetError) as exc:
                     self._force_recon = True
                     self.logger.debug("%s", exc)
 

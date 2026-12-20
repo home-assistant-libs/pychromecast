@@ -739,7 +739,7 @@ def test_log_disabled_level_is_skipped(caplog: pytest.LogCaptureFixture) -> None
 def test_connection_retry_logging(
     socket_client: SocketClient, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """Only the first retry is logged at INFO; exhaustion remains an error."""
+    """Only the first retry is logged at INFO; exhaustion is logged at DEBUG."""
     socket_client.tries = 3
     socket_client.retry_wait = 0
 
@@ -761,8 +761,12 @@ def test_connection_retry_logging(
         for record in caplog.records
         if record.levelno >= logging.WARNING
     ]
-    assert len(errors) == 1
-    assert "Failed to connect. No retries." in errors[0]
+    assert not errors
+    assert any(
+        record.levelno == logging.DEBUG
+        and "Failed to connect. No retries." in record.getMessage()
+        for record in caplog.records
+    )
 
 
 def test_connection_retry_wait_interrupted_by_stop(
