@@ -8,7 +8,12 @@ from uuid import UUID
 
 import zeroconf
 
-from .const import CastCapability
+from .const import (
+    CAST_TYPE_AUDIO,
+    CAST_TYPE_CHROMECAST,
+    CAST_TYPE_GROUP,
+    CastCapability,
+)
 
 # pylint: disable=invalid-name
 ZEROCONF_ERRORS: tuple[type[Exception], ...] = (IOError, asyncio.TimeoutError)
@@ -48,3 +53,16 @@ class MDNSServiceInfo:
     """Service info container."""
 
     name: str
+
+
+def cast_type_from_capabilities(capabilities: CastCapability | None) -> str | None:
+    """Return the cast type for the capabilities, None if they don't tell."""
+    if capabilities is None:
+        return None
+    if CastCapability.VIDEO_OUT in capabilities:
+        return CAST_TYPE_CHROMECAST
+    if CastCapability.MULTIZONE_GROUP in capabilities:
+        return CAST_TYPE_GROUP
+    if CastCapability.AUDIO_OUT in capabilities:
+        return CAST_TYPE_AUDIO
+    return None

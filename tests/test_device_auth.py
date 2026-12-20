@@ -9,7 +9,6 @@ import threading
 import time
 from typing import Any
 from unittest.mock import patch
-from uuid import UUID
 
 import pytest
 from device_auth_helpers import (
@@ -44,6 +43,7 @@ from pychromecast.device_auth import (
     DeviceAuthStatus,
     authenticate,
     build_challenge,
+    check_identity,
     _common_name,
     _candidate_paths,
     default_trust_roots,
@@ -92,7 +92,6 @@ def _verify(
     reply: CastMessage,
     *,
     peer_cert_der: bytes = _UNSET,
-    expected_uuid: UUID | None = TEST_UUID,
     trust_roots: list | None = _UNSET,
     now: Any = NOW,
 ) -> DeviceAuthResult:
@@ -100,7 +99,6 @@ def _verify(
         reply,
         nonce=NONCE,
         peer_cert_der=pki.tls_der if peer_cert_der is _UNSET else peer_cert_der,
-        expected_uuid=expected_uuid,
         trust_roots=[pki.root] if trust_roots is _UNSET else trust_roots,
         now=now,
     )
@@ -142,7 +140,7 @@ def test_valid_chain_one_intermediate(pki: TestPKI) -> None:
     assert result.trust_root == "Test Root CA"
     assert result.device_cert_subject == "CN=TEST FA8FCA000000,O=Test"
     assert result.tls_cert_cn == str(TEST_UUID)
-    assert result.uuid_checked
+    assert not result.uuid_checked
 
 
 def test_zero_intermediates(pki: TestPKI) -> None:
@@ -538,10 +536,23 @@ def test_hash_mismatch(pki: TestPKI) -> None:
     assert _verify(pki, reply).status is DeviceAuthStatus.SIGNATURE_INVALID
 
 
+def _identify(pki: TestPKI, tls_cn: str) -> DeviceAuthResult:
+    """Check the identity of a genuine device with a TLS certificate for tls_cn."""
+    result = _tls_reply(pki, der(make_tls_cert(tls_cn, pki.tls_key)))
+    assert result.verified
+    return check_identity(result, TEST_UUID)
+
+
+def test_uuid_matches(pki: TestPKI) -> None:
+    """Test a genuine device whose TLS certificate is for the expected UUID."""
+    result = _identify(pki, str(TEST_UUID))
+    assert result.status is DeviceAuthStatus.VERIFIED
+    assert result.uuid_checked
+
+
 def test_uuid_mismatch(pki: TestPKI) -> None:
     """Test a genuine device whose TLS certificate is for another UUID."""
-    cert = make_tls_cert(str(OTHER_UUID), pki.tls_key)
-    result = _tls_reply(pki, der(cert))
+    result = _identify(pki, str(OTHER_UUID))
     assert result.status is DeviceAuthStatus.UUID_MISMATCH
     assert str(OTHER_UUID) in result.detail
     assert str(TEST_UUID) in result.detail
@@ -551,38 +562,28 @@ def test_uuid_mismatch(pki: TestPKI) -> None:
     assert not result.verified
 
 
-def test_uuid_checked_last(pki: TestPKI) -> None:
-    """Test the UUID is only checked once the device is known to be genuine."""
-    cert = make_tls_cert(str(OTHER_UUID), pki.tls_key)
-    reply = _reply(pki, peer_cert_der=der(cert), sign_over=b"other data")
-    result = _verify(pki, reply, peer_cert_der=der(cert))
-    assert result.status is DeviceAuthStatus.SIGNATURE_INVALID
+def test_identity_of_failure_not_checked() -> None:
+    """Test checking the identity keeps a failure, it can't hide it."""
+    result = DeviceAuthResult(DeviceAuthStatus.SIGNATURE_INVALID, "the detail")
+    assert check_identity(result, TEST_UUID) is result
 
 
 def test_uuid_cn_not_a_uuid(pki: TestPKI) -> None:
     """Test a TLS certificate whose common name is not a UUID."""
-    cert = make_tls_cert("not-a-uuid", pki.tls_key)
-    result = _tls_reply(pki, der(cert))
+    result = _identify(pki, "not-a-uuid")
     assert result.status is DeviceAuthStatus.UUID_MISMATCH
     assert "'not-a-uuid' is not a UUID" in result.detail
 
 
 def test_uuid_cn_other_format(pki: TestPKI) -> None:
     """Test the UUID is compared as a UUID, not as a string."""
-    cert = make_tls_cert(TEST_UUID.hex.upper(), pki.tls_key)
-    result = _tls_reply(pki, der(cert))
+    result = _identify(pki, TEST_UUID.hex.upper())
     assert result.status is DeviceAuthStatus.VERIFIED
 
 
-def test_uuid_not_checked_when_none(pki: TestPKI) -> None:
-    """Test the UUID is not checked without an expected UUID."""
-    cert = make_tls_cert("anything", pki.tls_key)
-    result = _verify(
-        pki,
-        _reply(pki, peer_cert_der=der(cert)),
-        peer_cert_der=der(cert),
-        expected_uuid=None,
-    )
+def test_verify_does_not_check_identity(pki: TestPKI) -> None:
+    """Test a genuine device is verified whatever its TLS certificate is for."""
+    result = _tls_reply(pki, der(make_tls_cert("anything", pki.tls_key)))
     assert result.status is DeviceAuthStatus.VERIFIED
     assert not result.uuid_checked
     assert result.tls_cert_cn == "anything"
@@ -658,7 +659,6 @@ def _genuine(pki: TestPKI) -> Callable[[bytes], list[bytes | BaseException]]:
 def _authenticate(pki: TestPKI, sock: FakeAuthSocket) -> DeviceAuthResult:
     return authenticate(
         sock,  # type: ignore[arg-type]
-        expected_uuid=TEST_UUID,
         timeout=1,
         trust_roots=[pki.root],
         now=NOW,
@@ -1091,7 +1091,6 @@ def test_authenticate_reply_deadline(pki: TestPKI) -> None:
         start = time.monotonic()
         result = authenticate(
             sock,  # type: ignore[arg-type]
-            expected_uuid=TEST_UUID,
             timeout=1,
             trust_roots=[pki.root],
             now=NOW,

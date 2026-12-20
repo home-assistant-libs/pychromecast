@@ -26,7 +26,7 @@ from .discovery import (  # noqa: F401
     stop_discovery,
 )
 from .dial import get_cast_type
-from .const import CAST_TYPE_CHROMECAST, CAST_TYPE_GROUP, REQUEST_TIMEOUT
+from .const import CAST_TYPE_CHROMECAST, REQUEST_TIMEOUT
 from .controllers.media import STREAM_TYPE_BUFFERED, MediaController  # noqa: F401
 from .controllers.receiver import CastStatus, CastStatusListener
 from .device_auth import DeviceAuthSettings
@@ -330,10 +330,9 @@ class Chromecast(CastStatusListener):
                   The zeroconf instance may be obtained from the browser returned by
                   pychromecast.start_discovery().
     :param device_auth: Authenticate the device on every connect, and don't talk to
-                        a device which is not genuine, or whose certificate is not
-                        for cast_info.uuid. A cast group is only checked to
-                        be served by a genuine device. Set to False to talk to
-                        any device, the device's identity is then not
+                        a device which is not genuine, or which is not the device
+                        or cast group with cast_info.uuid. Set to False to talk
+                        to any device, the device's identity is then not
                         verified.
     """
 
@@ -368,13 +367,7 @@ class Chromecast(CastStatusListener):
             retry_wait=retry_wait,
             services=cast_info.services,
             zconf=zconf,
-            # A group is served by its current leader, which authenticates as
-            # itself, so only check that a genuine device serves it
-            device_auth=DeviceAuthSettings(
-                expected_uuid=None
-                if cast_info.cast_type == CAST_TYPE_GROUP
-                else cast_info.uuid
-            )
+            device_auth=DeviceAuthSettings(expected_uuid=cast_info.uuid)
             if device_auth
             else None,
         )

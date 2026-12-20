@@ -176,21 +176,20 @@ device must answer with its device certificate, which must chain up to one of
 Google's Cast root certificates, and a signature made with that certificate's
 key over the nonce and the device's TLS certificate. This proves the device is
 a genuine cast device, and that the TLS connection ends at that device: a
-relay in between can't read or alter the traffic. A relay which just forwards
-the encrypted traffic can still choose which endpoint of that genuine device
-is reached, see the limitations below.
+relay in between can't read or alter the traffic.
 
-PyChromecast also checks that the common name of the device's TLS certificate
-is the UUID the device was discovered with. Because the signature covers the
-TLS certificate, a genuine device can't claim another device's UUID. A device
-presenting the expected UUID is accepted on any port.
+PyChromecast then checks the identity of the device: it asks the authenticated
+device for its device info, which says whether the endpoint serves a cast
+group. For a device, the common name of its TLS certificate must be the UUID
+the device was discovered with. Because the signature covers the TLS
+certificate, a genuine device can't claim another device's UUID. A cast group
+is served by its current leader, which authenticates as itself, so for a group
+the UUID the leader reports for the group must be the expected UUID. A device
+which doesn't answer the device info request is checked as a device.
 
-A cast group is served by its current leader, which authenticates as itself:
-nothing it sends names the group. A cast group is therefore only checked to be
-served by a genuine cast device, not by which one.
-
-Nothing but the challenge is sent on a connection to a device which fails
-authentication. Unauthenticated
+Nothing but the challenge is sent on a connection to a device which is not
+genuine, and nothing but the challenge and the device info request on a
+connection to a genuine device with another identity. Unauthenticated
 metadata requests made outside the cast connection, like the ``eureka_info``
 request which looks up a device's cast type when it isn't known, for example
 for ``get_chromecast_from_host``, or discovery of ``known_hosts``, may still
@@ -230,17 +229,8 @@ controllers which send credentials, such as ``HomeAssistantController`` or
 
 Limitations: the certificate revocation list sent by the device is not
 checked, and devices are not pinned. A rooted genuine device can still pass
-authentication for any UUID. A cast group is only checked to be served by a
-genuine device, so an attacker who can spoof mDNS or ARP can redirect a group
-connection to any genuine device they own. Whether a cast is a group comes
-from its unauthenticated mDNS record: a port other than 8009, the model name
-``Google Cast Group``, or, for an unknown model, its capabilities. So an
-attacker who can spoof mDNS can also redirect a device connection to a genuine
-device they own, by advertising the device's UUID as a group. An attacker who
-can spoof mDNS can point a device at the port of a group the device leads, and
-an attacker who can also forward TCP can redirect a connection to another
-endpoint of the same genuine device. Traffic and credentials stay end to end
-with the genuine device which answers.
+authentication for any UUID, and report any device info. Traffic and
+credentials stay end to end with the genuine device which answers.
 
 Thanks
 ------

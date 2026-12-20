@@ -19,22 +19,38 @@ import time
 from collections import defaultdict
 from collections.abc import Callable
 from dataclasses import dataclass
-from struct import pack, unpack
+from struct import unpack
 from typing import Any
 
 import zeroconf
 
 from .config import APP_AUDIBLE
-from .const import MESSAGE_TYPE, PLATFORM_DESTINATION_ID, REQUEST_ID, SESSION_ID
+from .const import (
+    CAST_TYPE_GROUP,
+    MESSAGE_TYPE,
+    PLATFORM_DESTINATION_ID,
+    REQUEST_ID,
+    SESSION_ID,
+)
 from .controllers import BaseController, CallbackType, Listeners
 from .controllers.heartbeat import NS_HEARTBEAT, HeartbeatController
 from .controllers.media import MediaController
-from .controllers.receiver import CastStatus, CastStatusListener, ReceiverController
+from .controllers.receiver import (
+    NS_RECEIVER_DISCOVERY,
+    TYPE_GET_DEVICE_INFO,
+    CastStatus,
+    CastStatusListener,
+    DeviceInfo,
+    ReceiverController,
+    parse_device_info,
+)
 from .device_auth import (
     DEVICE_AUTH_TIMEOUT,
     DeviceAuthResult,
     DeviceAuthSettings,
     authenticate,
+    check_group_identity,
+    check_identity,
 )
 from .dial import get_host_from_service
 from .error import (
@@ -47,15 +63,31 @@ from .error import (
     UnsupportedNamespace,
 )
 
+from .framing import read_message, write_message
+
 # pylint: disable-next=no-name-in-module
 from .generated.cast_channel_pb2 import CastMessage
-from .models import HostServiceInfo, MDNSServiceInfo
+from .models import HostServiceInfo, MDNSServiceInfo, cast_type_from_capabilities
 
 NS_CONNECTION = "urn:x-cast:com.google.cast.tp.connection"
 
 TYPE_CONNECT = "CONNECT"
 TYPE_CLOSE = "CLOSE"
 TYPE_LOAD = "LOAD"
+
+CONNECT_DATA = {
+    MESSAGE_TYPE: TYPE_CONNECT,
+    "origin": {},
+    "userAgent": "PyChromecast",
+    "senderInfo": {
+        "sdkType": 2,
+        "version": "15.605.1.3",
+        "browserVersion": "44.0.2403.30",
+        "platform": 4,
+        "systemVersion": "Macintosh; Intel Mac OS X10_10_3",
+        "connectionType": 1,
+    },
+}
 
 # The socket connection is being setup
 CONNECTION_STATUS_CONNECTING = "CONNECTING"
@@ -98,6 +130,20 @@ def _dict_from_message_payload(message: CastMessage) -> dict:
             message.payload_utf8,
         )
         return {}
+
+
+def _build_message(
+    source_id: str, destination_id: str, namespace: str, data: dict
+) -> CastMessage:
+    """Return a message with a JSON payload."""
+    return CastMessage(
+        protocol_version=CastMessage.CASTV2_1_0,
+        source_id=source_id,
+        destination_id=destination_id,
+        namespace=namespace,
+        payload_type=CastMessage.STRING,
+        payload_utf8=json.dumps(data, ensure_ascii=False),
+    )
 
 
 def _message_to_string(
@@ -502,17 +548,28 @@ class SocketClient(threading.Thread, CastStatusListener):
     def _authenticate_device(
         self, tls_socket: ssl.SSLSocket
     ) -> DeviceAuthResult | None:
-        """Authenticate the device, raise DeviceAuthenticationError on failure.
+        """Authenticate the device and check its identity.
 
-        Returns None if device authentication is disabled.
+        Raises DeviceAuthenticationError on failure. Returns None if device
+        authentication is disabled.
         """
         if self.device_auth is None:
             return None
-        result = authenticate(
-            tls_socket,
-            expected_uuid=self.device_auth.expected_uuid,
-            timeout=min(self.timeout, DEVICE_AUTH_TIMEOUT),
-        )
+        timeout = min(self.timeout, DEVICE_AUTH_TIMEOUT)
+        result = authenticate(tls_socket, timeout=timeout)
+        expected_uuid = self.device_auth.expected_uuid
+        if result.verified and expected_uuid is not None:
+            device_info = self._query_device_info(tls_socket, timeout)
+            if (
+                device_info is not None
+                and cast_type_from_capabilities(device_info.capabilities)
+                == CAST_TYPE_GROUP
+            ):
+                result = check_group_identity(
+                    result, device_info.device_id, expected_uuid
+                )
+            else:
+                result = check_identity(result, expected_uuid)
         if not result.verified:
             raise DeviceAuthenticationError(result)
         identity = "" if result.uuid_checked else " (UUID not checked)"
@@ -523,6 +580,40 @@ class SocketClient(threading.Thread, CastStatusListener):
             identity,
         )
         return result
+
+    def _query_device_info(
+        self, tls_socket: ssl.SSLSocket, timeout: float
+    ) -> DeviceInfo | None:
+        """Return the device info, None if the device doesn't answer in time."""
+        for namespace, data in (
+            (NS_CONNECTION, CONNECT_DATA),
+            (
+                NS_RECEIVER_DISCOVERY,
+                {
+                    MESSAGE_TYPE: TYPE_GET_DEVICE_INFO,
+                    REQUEST_ID: self._gen_request_id(),
+                },
+            ),
+        ):
+            write_message(
+                tls_socket,
+                _build_message(
+                    self.source_id, PLATFORM_DESTINATION_ID, namespace, data
+                ),
+            )
+        if PLATFORM_DESTINATION_ID not in self._open_channels:
+            self._open_channels.append(PLATFORM_DESTINATION_ID)
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                message = read_message(tls_socket, deadline)
+            except TimeoutError, ValueError:
+                return None
+            if message.namespace != NS_RECEIVER_DISCOVERY:
+                continue
+            device_info = parse_device_info(_dict_from_message_payload(message))
+            if device_info is not None:
+                return device_info
 
     def _close_socket(self) -> None:
         """Close the socket to the Chromecast, if any."""
@@ -952,17 +1043,7 @@ class SocketClient(threading.Thread, CastStatusListener):
         if inc_session_id:
             data[SESSION_ID] = self.session_id
 
-        msg = CastMessage()
-
-        msg.protocol_version = msg.CASTV2_1_0
-        msg.source_id = self.source_id
-        msg.destination_id = destination_id
-        msg.payload_type = CastMessage.STRING
-        msg.namespace = namespace
-        msg.payload_utf8 = json.dumps(data, ensure_ascii=False)
-
-        # prepend message with Big-Endian 4 byte payload size
-        be_size = pack(">I", msg.ByteSize())
+        msg = _build_message(self.source_id, destination_id, namespace, data)
 
         # Log all messages except heartbeat
         if (
@@ -982,7 +1063,7 @@ class SocketClient(threading.Thread, CastStatusListener):
         if callback_function and request_id is not None:
             self._request_callbacks[request_id] = callback_function
         try:
-            self.socket.sendall(be_size + msg.SerializeToString())
+            write_message(self.socket, msg)
         except OSError as exc:
             if request_id is not None:
                 self._request_callbacks.pop(request_id, None)
@@ -1064,22 +1145,7 @@ class SocketClient(threading.Thread, CastStatusListener):
 
             try:
                 self.send_message(
-                    destination_id,
-                    NS_CONNECTION,
-                    {
-                        MESSAGE_TYPE: TYPE_CONNECT,
-                        "origin": {},
-                        "userAgent": "PyChromecast",
-                        "senderInfo": {
-                            "sdkType": 2,
-                            "version": "15.605.1.3",
-                            "browserVersion": "44.0.2403.30",
-                            "platform": 4,
-                            "systemVersion": "Macintosh; Intel Mac OS X10_10_3",
-                            "connectionType": 1,
-                        },
-                    },
-                    no_add_request_id=True,
+                    destination_id, NS_CONNECTION, CONNECT_DATA, no_add_request_id=True
                 )
             except Exception:
                 # Not sent, so it must be sent on the next connection
