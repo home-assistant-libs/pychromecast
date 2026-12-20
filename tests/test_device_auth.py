@@ -428,7 +428,7 @@ def test_tls_cert_expired(pki: TestPKI) -> None:
     )
     result = _tls_reply(pki, der(cert))
     assert result.status is DeviceAuthStatus.TLS_CERT_INVALID
-    assert "system clock" in result.detail
+    assert "system clock" in result.message
 
 
 def test_tls_cert_not_yet_valid(pki: TestPKI) -> None:

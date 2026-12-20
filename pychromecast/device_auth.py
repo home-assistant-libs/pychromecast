@@ -428,29 +428,6 @@ def _parse_tls_cert(peer_cert_der: bytes | None) -> x509.Certificate:
     return _parse_cert(peer_cert_der, status, "TLS certificate")
 
 
-def _check_tls_cert_validity(cert: x509.Certificate, now: datetime) -> None:
-    """Check the TLS certificate is valid now, for at most a few more days."""
-    status = DeviceAuthStatus.TLS_CERT_INVALID
-    if now < cert.not_valid_before_utc:
-        raise _AuthFailure(
-            status,
-            "TLS certificate is not valid before "
-            f"{cert.not_valid_before_utc.isoformat()}, check the system clock",
-        )
-    if cert.not_valid_after_utc < now:
-        raise _AuthFailure(
-            status,
-            f"TLS certificate expired at {cert.not_valid_after_utc.isoformat()}, "
-            "check the system clock",
-        )
-    if cert.not_valid_after_utc > now + MAX_TLS_CERT_REMAINING_VALIDITY:
-        raise _AuthFailure(
-            status,
-            f"TLS certificate is valid until {cert.not_valid_after_utc.isoformat()}, "
-            "too far in the future, check the system clock",
-        )
-
-
 def _signed_by(child: x509.Certificate, issuer: x509.Certificate) -> bool:
     """Return True if issuer's key signed child.
 
@@ -532,20 +509,36 @@ def _check_rsa_key(cert: x509.Certificate, what: str) -> None:
         )
 
 
-def _check_validity(cert: x509.Certificate, what: str, now: datetime) -> None:
+def _check_validity(
+    cert: x509.Certificate,
+    what: str,
+    now: datetime,
+    status: DeviceAuthStatus = DeviceAuthStatus.CERT_EXPIRED,
+) -> None:
     """Check the certificate is valid now."""
     if now < cert.not_valid_before_utc:
         raise _AuthFailure(
-            DeviceAuthStatus.CERT_EXPIRED,
+            status,
             f"{what} {_subject(cert)} is not valid before "
             f"{cert.not_valid_before_utc.isoformat()}",
         )
     if cert.not_valid_after_utc < now:
         raise _AuthFailure(
-            DeviceAuthStatus.CERT_EXPIRED,
+            status,
             f"{what} {_subject(cert)} expired at "
-            f"{cert.not_valid_after_utc.isoformat()}, "
-            "a firmware update of the device may fix this",
+            f"{cert.not_valid_after_utc.isoformat()}",
+        )
+
+
+def _check_tls_cert_validity(cert: x509.Certificate, now: datetime) -> None:
+    """Check the TLS certificate is valid now, for at most a few more days."""
+    status = DeviceAuthStatus.TLS_CERT_INVALID
+    _check_validity(cert, "TLS certificate", now, status)
+    if cert.not_valid_after_utc > now + MAX_TLS_CERT_REMAINING_VALIDITY:
+        raise _AuthFailure(
+            status,
+            f"TLS certificate {_subject(cert)} is valid until "
+            f"{cert.not_valid_after_utc.isoformat()}, too far in the future",
         )
 
 
