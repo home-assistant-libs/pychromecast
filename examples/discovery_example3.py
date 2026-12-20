@@ -54,14 +54,16 @@ uuids = []
 if args.uuid:
     uuids.append(UUID(args.uuid))
 
+zconf = create_zeroconf(args)
 devices, browser = pychromecast.discovery.discover_listed_chromecasts(
     friendly_names=friendly_names,
     uuids=uuids,
     known_hosts=args.known_host,
-    zeroconf_instance=create_zeroconf(args),
+    zeroconf_instance=zconf,
 )
 # Shut down discovery
 browser.stop_discovery()
+zconf.close()
 
 print(f"Discovered {len(devices)} device(s):")
 for device in devices:

@@ -114,7 +114,8 @@ def get_listed_chromecasts(
       A list of Chromecast objects matching the criteria,
       or an empty list if no matching chromecasts were found.
       A service browser to keep the Chromecast mDNS data updated. When updates
-      are (no longer) needed, call browser.stop_discovery().
+      are no longer needed, call browser.stop_discovery(). This does not close
+      the zeroconf instance, see zeroconf_instance.
 
     To only discover chromecast devices without connecting to them, use
     discover_listed_chromecasts instead.
@@ -126,7 +127,11 @@ def get_listed_chromecasts(
     :param timeout: passed to get_chromecasts
     :param discovery_timeout: A floating point number specifying the time to wait
                                devices matching the criteria have been found.
-    :param zeroconf_instance: An existing zeroconf instance.
+    :param zeroconf_instance: An existing zeroconf instance, which is not closed
+                              by pychromecast. If None, a new instance is created
+                              and made available as browser.zc; the caller should
+                              close it with browser.zc.close() once the browser
+                              and any Chromecast objects are no longer used.
     """
 
     cc_list: dict[UUID, Chromecast] = {}
@@ -213,7 +218,8 @@ def get_chromecasts(  # pylint: disable=too-many-locals
       A list of Chromecast objects, or an empty list if no matching chromecasts were
       found.
       A service browser to keep the Chromecast mDNS data updated. When updates
-      are (no longer) needed, call browser.stop_discovery().
+      are no longer needed, call browser.stop_discovery(). This does not close
+      the zeroconf instance, see zeroconf_instance.
 
     To only discover chromecast devices without connecting to them, use
     discover_chromecasts instead.
@@ -233,7 +239,11 @@ def get_chromecasts(  # pylint: disable=too-many-locals
                      and returns a function which can be executed to stop discovery.
     :param callback: Callback which is triggered for each discovered chromecast when
                      blocking = False.
-    :param zeroconf_instance: An existing zeroconf instance.
+    :param zeroconf_instance: An existing zeroconf instance, which is not closed
+                              by pychromecast. If None, a new instance is created
+                              and made available as browser.zc; the caller should
+                              close it with browser.zc.close() once the browser
+                              and any Chromecast objects are no longer used.
     """
     if blocking:
         # Thread blocking chromecast discovery

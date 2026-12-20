@@ -14,7 +14,12 @@ from pychromecast.const import (
     CastCapability,
 )
 from pychromecast.dial import DeviceStatus
-from pychromecast.discovery import HostBrowser, ZeroConfListener
+from pychromecast.discovery import (
+    CastBrowser,
+    HostBrowser,
+    ZeroConfListener,
+    discover_listed_chromecasts,
+)
 from pychromecast.models import CastInfo, MDNSServiceInfo
 
 HOST = "192.0.2.1"
@@ -225,3 +230,29 @@ def test_mdns_update_keeps_details() -> None:
     assert cast_info.mac_address == MAC_ADDRESS
     assert cast_info.product_name == "product"
     assert cast_info.cast_build_revision == "1.2.3"
+
+
+@patch("pychromecast.discovery.zeroconf.ServiceBrowser")
+def test_stop_discovery_does_not_close_zeroconf(service_browser: MagicMock) -> None:
+    """Test that stopping discovery leaves the zeroconf instance open."""
+    zconf = MagicMock()
+    browser = CastBrowser(MagicMock(), zconf)
+    browser.start_discovery()
+    browser.stop_discovery()
+    browser.stop_discovery()
+
+    service_browser.return_value.cancel.assert_called_once()
+    zconf.close.assert_not_called()
+
+
+@patch("pychromecast.discovery.zeroconf.ServiceBrowser")
+@patch("pychromecast.discovery.create_zeroconf")
+def test_created_zeroconf_is_left_to_caller(
+    create_zeroconf: MagicMock, _service_browser: MagicMock
+) -> None:
+    """Test that a zeroconf instance created by a helper is exposed, not closed."""
+    _, browser = discover_listed_chromecasts(discovery_timeout=0)
+    browser.stop_discovery()
+
+    create_zeroconf.return_value.close.assert_not_called()
+    assert browser.zc is create_zeroconf.return_value

@@ -36,12 +36,14 @@ args = parser.parse_args()
 
 configure_logging(args)
 
+zconf = create_zeroconf(args)
 casts, browser = pychromecast.get_chromecasts(
     known_hosts=args.known_host,
-    zeroconf_instance=create_zeroconf(args),
+    zeroconf_instance=zconf,
 )
 # Shut down discovery as we don't care about updates
 browser.stop_discovery()
+zconf.close()
 if len(casts) == 0:
     print("No Devices Found")
     sys.exit(1)

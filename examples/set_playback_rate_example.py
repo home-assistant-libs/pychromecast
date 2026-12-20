@@ -52,10 +52,11 @@ args = parser.parse_args()
 
 configure_logging(args)
 
+zconf = create_zeroconf(args)
 chromecasts, browser = pychromecast.get_listed_chromecasts(
     friendly_names=[args.cast],
     known_hosts=args.known_host,
-    zeroconf_instance=create_zeroconf(args),
+    zeroconf_instance=zconf,
 )
 if not chromecasts:
     print(f'No chromecast with name "{args.cast}" discovered')
@@ -80,3 +81,4 @@ for speed in SPEEDS:
 
 # Shut down discovery
 browser.stop_discovery()
+zconf.close()

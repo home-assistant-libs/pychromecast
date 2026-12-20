@@ -178,7 +178,8 @@ class SocketClient(threading.Thread, CastStatusListener):
                      attempting reconnect.
     :param zconf: A zeroconf instance, needed if a list of services is passed.
                   The zeroconf instance may be obtained from the browser returned by
-                  pychromecast.start_discovery().
+                  the discovery functions, as browser.zc. It is not closed by
+                  SocketClient.
     """
 
     # pylint: disable-next=too-many-arguments

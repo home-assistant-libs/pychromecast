@@ -39,8 +39,9 @@ How to use
     >> zconf = zeroconf.Zeroconf()
     >> browser = pychromecast.CastBrowser(pychromecast.SimpleCastListener(lambda uuid, service: print(browser.devices[uuid].friendly_name)), zconf)
     >> browser.start_discovery()
-    >> # Shut down discovery
-    >> pychromecast.discovery.stop_discovery(browser)
+    >> # Shut down discovery, the zeroconf instance is owned by the caller and is not closed
+    >> browser.stop_discovery()
+    >> zconf.close()
 
     >> # Discover and connect to chromecasts named Living Room
     >> chromecasts, browser = pychromecast.get_listed_chromecasts(friendly_names=["Living Room"])
@@ -77,7 +78,11 @@ How to use
     >> mc.play()
 
     >> # Shut down discovery
-    >> pychromecast.discovery.stop_discovery(browser)
+    >> browser.stop_discovery()
+    >> # The discovery functions create a zeroconf instance if none is passed,
+    >> # close it once the Chromecast objects are no longer used
+    >> cast.disconnect()
+    >> browser.zc.close()
 
 Adding support for extra namespaces
 -----------------------------------

@@ -39,11 +39,13 @@ args = parser.parse_args()
 
 configure_logging(args)
 
+zconf = create_zeroconf(args)
 devices, browser = pychromecast.discovery.discover_chromecasts(
-    known_hosts=args.known_host, zeroconf_instance=create_zeroconf(args)
+    known_hosts=args.known_host, zeroconf_instance=zconf
 )
 # Shut down discovery
 browser.stop_discovery()
+zconf.close()
 
 print(f"Discovered {len(devices)} device(s):")
 for device in devices:

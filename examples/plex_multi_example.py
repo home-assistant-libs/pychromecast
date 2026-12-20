@@ -114,10 +114,11 @@ def start_item_info(_media: Any) -> None:
         print(f"Starting From: {_media}")
 
 
+zconf = create_zeroconf(args)
 chromecasts, browser = pychromecast.get_listed_chromecasts(
     friendly_names=[args.cast],
     known_hosts=args.known_host,
-    zeroconf_instance=create_zeroconf(args),
+    zeroconf_instance=zconf,
 )
 cast = next((cc for cc in chromecasts if cc.name == args.cast), None)
 
@@ -131,6 +132,7 @@ if not cast:
     )
     print(f"Chromecasts found: {foundCasts}")
     browser.stop_discovery()
+    zconf.close()
     sys.exit(1)
 
 plex_server = PlexServer(args.url, args.token)
@@ -183,3 +185,4 @@ if getattr(media, "TYPE", None) == "playlist":
 
 # Shut down discovery
 browser.stop_discovery()
+zconf.close()

@@ -97,3 +97,5 @@ except KeyboardInterrupt:
 
 # Shut down discovery
 browser.stop_discovery()
+if zconf:
+    zconf.close()

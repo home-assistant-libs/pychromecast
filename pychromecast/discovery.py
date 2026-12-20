@@ -624,8 +624,10 @@ class CastBrowser:
     When a Chromecast is updated, cast_listener.update_cast is called
     When a Chromecast is lost, the cast_listener.remove_cast is called
 
-    A shared zeroconf instance can be passed as zeroconf_instance. If no
-    instance is passed, a new instance will be created.
+    A zeroconf instance can be passed as zeroconf_instance. The browser never
+    closes it: it is owned by the caller, who should close it once the browser
+    and any Chromecast objects using it are no longer needed. If no instance is
+    passed, mDNS is not used and only the known hosts are polled.
     """
 
     def __init__(
@@ -666,9 +668,6 @@ class CastBrowser:
         a chromecast is discovered, callback will be called with the
         discovered chromecast's zeroconf name. This is the dictionary key to find
         the chromecast metadata in CastBrowser.devices.
-
-        A shared zeroconf instance can be passed as zeroconf_instance. If no
-        instance is passed, a new instance will be created.
         """
 
         if self.zc:
@@ -680,14 +679,17 @@ class CastBrowser:
         self.host_browser.start()
 
     def stop_discovery(self) -> None:
-        """Stop the chromecast discovery threads."""
+        """Stop the chromecast discovery threads.
+
+        The zeroconf instance is not closed, it is owned by the caller.
+        """
         if self._zc_browser:
             try:
                 self._zc_browser.cancel()
             except RuntimeError:
                 # Throws if called from service callback when joining the zc browser thread
                 pass
-            self._zc_browser.zc.close()
+            self._zc_browser = None
         self.host_browser.stop.set()
         self.host_browser.join()
 
@@ -757,9 +759,14 @@ def discover_chromecasts(
     Returns a tuple of:
       A list of chromecast devices, or an empty list if no chromecasts were found.
       A service browser to keep the Chromecast mDNS data updated. When updates
-      are (no longer) needed, call browser.stop_discovery().
+      are no longer needed, call browser.stop_discovery(). This does not close
+      the zeroconf instance, see zeroconf_instance.
 
-    :param zeroconf_instance: An existing zeroconf instance.
+    :param zeroconf_instance: An existing zeroconf instance, which is not closed
+                              by pychromecast. If None, a new instance is created
+                              and made available as browser.zc; the caller should
+                              close it with browser.zc.close() once the browser
+                              and any Chromecast objects are no longer used.
     """
 
     _LOGGER.info(
@@ -797,13 +804,18 @@ def discover_listed_chromecasts(
       A list of chromecast devices matching the criteria,
       or an empty list if no matching chromecasts were found.
       A service browser to keep the Chromecast mDNS data updated. When updates
-      are (no longer) needed, call browser.stop_discovery().
+      are no longer needed, call browser.stop_discovery(). This does not close
+      the zeroconf instance, see zeroconf_instance.
 
     :param friendly_names: A list of wanted friendly names
     :param uuids: A list of wanted uuids
     :param discovery_timeout: A floating point number specifying the time to wait
                                devices matching the criteria have been found.
-    :param zeroconf_instance: An existing zeroconf instance.
+    :param zeroconf_instance: An existing zeroconf instance, which is not closed
+                              by pychromecast. If None, a new instance is created
+                              and made available as browser.zc; the caller should
+                              close it with browser.zc.close() once the browser
+                              and any Chromecast objects are no longer used.
     """
 
     cc_list: dict[UUID, CastInfo] = {}
