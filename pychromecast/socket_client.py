@@ -25,13 +25,7 @@ from typing import Any
 import zeroconf
 
 from .config import APP_AUDIBLE
-from .const import (
-    CAST_TYPE_GROUP,
-    MESSAGE_TYPE,
-    PLATFORM_DESTINATION_ID,
-    REQUEST_ID,
-    SESSION_ID,
-)
+from .const import MESSAGE_TYPE, PLATFORM_DESTINATION_ID, REQUEST_ID, SESSION_ID
 from .controllers import BaseController, CallbackType, Listeners
 from .controllers.heartbeat import NS_HEARTBEAT, HeartbeatController
 from .controllers.media import MediaController
@@ -513,12 +507,9 @@ class SocketClient(threading.Thread, CastStatusListener):
             return DeviceAuthResult(
                 DeviceAuthStatus.DISABLED, "device authentication disabled"
             )
-        # A group is served by its current leader, which authenticates as
-        # itself, so only check that a genuine device serves it
-        is_group = self.cast_type == CAST_TYPE_GROUP
         result = authenticate(
             tls_socket,
-            expected_uuid=None if is_group else self.device_auth.expected_uuid,
+            expected_uuid=self.device_auth.expected_uuid,
             timeout=min(self.timeout, DEVICE_AUTH_TIMEOUT),
         )
         if not result.verified:

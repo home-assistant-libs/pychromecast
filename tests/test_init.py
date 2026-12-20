@@ -17,7 +17,7 @@ def test_import() -> None:
     assert pychromecast.Chromecast
 
 
-def _cast_info() -> CastInfo:
+def _cast_info(cast_type: str = "audio") -> CastInfo:
     return CastInfo(
         {HostServiceInfo("192.0.2.1", 8009)},
         TEST_UUID,
@@ -25,7 +25,7 @@ def _cast_info() -> CastInfo:
         "Kitchen",
         "192.0.2.1",
         8009,
-        "audio",
+        cast_type,
         "Google Inc.",
     )
 
@@ -41,6 +41,15 @@ def test_chromecast_device_auth(kwargs: dict[str, Any], device_auth: bool) -> No
     assert socket_client.call_args.kwargs[
         "device_auth"
     ] == pychromecast.DeviceAuthSettings(enabled=device_auth, expected_uuid=TEST_UUID)
+
+
+def test_chromecast_group_uuid_not_checked() -> None:
+    """Test a group is only checked to be served by a genuine device."""
+    with patch("pychromecast.socket_client.SocketClient") as socket_client:
+        pychromecast.Chromecast(_cast_info("group"))
+    assert socket_client.call_args.kwargs[
+        "device_auth"
+    ] == pychromecast.DeviceAuthSettings(enabled=True, expected_uuid=None)
 
 
 @pytest.mark.parametrize("device_auth", [True, False])

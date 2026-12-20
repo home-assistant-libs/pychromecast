@@ -948,7 +948,9 @@ def test_e2e_group_served_by_genuine_leader(
 ) -> None:
     """Test a group served by a genuine device with another UUID is accepted."""
     receiver = receiver_factory(tls_cn=str(OTHER_UUID))
-    client = _e2e_client(make_client, pki, receiver.port, cast_type="group")
+    client = _e2e_client(
+        make_client, pki, receiver.port, cast_type="group", expected_uuid=None
+    )
     result = _connect(client)
 
     assert client.is_connected
@@ -1001,7 +1003,9 @@ def test_e2e_group_not_genuine(
 ) -> None:
     """Test a group endpoint which is not genuine is refused."""
     receiver = receiver_factory("wrong_sig", tls_cn=str(OTHER_UUID))
-    client = _e2e_client(make_client, pki, receiver.port, cast_type="group")
+    client = _e2e_client(
+        make_client, pki, receiver.port, cast_type="group", expected_uuid=None
+    )
     with pytest.raises(DeviceAuthenticationError) as err:
         client.initialize_connection()
 
@@ -1199,16 +1203,13 @@ def test_first_auth_failure_warns(
 
 
 @pytest.mark.usefixtures("connect_patches", "fake_tls")
-@pytest.mark.parametrize(
-    ("cast_type", "expected_uuid"), [("cast", TEST_UUID), ("group", None)]
-)
-def test_group_uuid_not_checked(
+@pytest.mark.parametrize("expected_uuid", [TEST_UUID, None])
+def test_expected_uuid_passed(
     make_client: Callable[..., SocketClient],
-    cast_type: str,
     expected_uuid: UUID | None,
 ) -> None:
-    """Test a group is only checked to be served by a genuine device."""
-    client = make_client(cast_type=cast_type)
+    """Test the expected UUID of the settings is checked."""
+    client = make_client(expected_uuid=expected_uuid)
     with patch(
         "pychromecast.socket_client.authenticate", return_value=VERIFIED
     ) as auth:

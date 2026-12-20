@@ -26,7 +26,7 @@ from .discovery import (  # noqa: F401
     stop_discovery,
 )
 from .dial import get_cast_type
-from .const import CAST_TYPE_CHROMECAST, REQUEST_TIMEOUT
+from .const import CAST_TYPE_CHROMECAST, CAST_TYPE_GROUP, REQUEST_TIMEOUT
 from .controllers.media import STREAM_TYPE_BUFFERED, MediaController  # noqa: F401
 from .controllers.receiver import CastStatus, CastStatusListener
 from .device_auth import DeviceAuthSettings
@@ -368,8 +368,13 @@ class Chromecast(CastStatusListener):
             retry_wait=retry_wait,
             services=cast_info.services,
             zconf=zconf,
+            # A group is served by its current leader, which authenticates as
+            # itself, so only check that a genuine device serves it
             device_auth=DeviceAuthSettings(
-                enabled=device_auth, expected_uuid=cast_info.uuid
+                enabled=device_auth,
+                expected_uuid=None
+                if cast_info.cast_type == CAST_TYPE_GROUP
+                else cast_info.uuid,
             ),
         )
 
