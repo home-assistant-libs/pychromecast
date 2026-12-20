@@ -23,6 +23,7 @@ from pychromecast.generated.cast_channel_pb2 import (  # pylint: disable=no-name
 )
 from pychromecast.models import HostServiceInfo
 from pychromecast.socket_client import (
+    CONNECTION_STATUS_CONNECTING,
     CONNECTION_STATUS_DISCONNECTED,
     CONNECTION_STATUS_LOST,
     NS_CONNECTION,
@@ -810,6 +811,26 @@ def test_connection_stopped_between_services(socket_client: SocketClient) -> Non
     connect.assert_called_once()
 
 
+def test_connection_stopped_while_connecting(socket_client: SocketClient) -> None:
+    """Test a connection failing because of a stop isn't reported or backed off."""
+    listener = MagicMock()
+    socket_client.register_connection_listener(listener)
+
+    def stop_and_fail(*_: object) -> None:
+        socket_client.stop.set()
+        raise OSError("Connection aborted")
+
+    with (
+        patch("socket.create_connection", side_effect=stop_and_fail),
+        pytest.raises(PyChromecastStopped),
+    ):
+        socket_client.initialize_connection()
+
+    statuses = [c.args[0].status for c in listener.new_connection_status.mock_calls]
+    assert statuses == [CONNECTION_STATUS_CONNECTING]
+    assert not socket_client._retries  # pylint: disable=protected-access
+
+
 def test_connection_stopped_before_connecting(
     socket_client: SocketClient, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -860,6 +881,32 @@ def test_socket_error_logged_without_traceback(
         for record in caplog.records
     )
     # Reconnected
+    assert initialize_connection.call_count == 2
+
+
+def test_connection_reset_logged_at_debug(
+    socket_client: SocketClient, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Test a connection reset is logged at debug, and reconnects."""
+
+    def connect() -> None:
+        socket_client._force_recon = False  # pylint: disable=protected-access
+
+    with (
+        patch.object(
+            socket_client, "initialize_connection", side_effect=connect
+        ) as initialize_connection,
+        patch.object(
+            socket_client,
+            "_run_once",
+            side_effect=[ConnectionResetError(104, "Reset"), PyChromecastStopped()],
+        ),
+        caplog.at_level(logging.DEBUG, logger="pychromecast.socket_client"),
+    ):
+        socket_client.run()
+
+    assert any("Reset" in record.getMessage() for record in caplog.records)
+    assert all(record.levelno < logging.INFO for record in caplog.records)
     assert initialize_connection.call_count == 2
 
 
