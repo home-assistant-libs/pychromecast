@@ -72,7 +72,6 @@ VERIFIED = DeviceAuthResult(
     trust_root="Test Root CA",
     tls_cert_cn=str(TEST_UUID),
     uuid_checked=True,
-    hash_algorithm="sha256",
 )
 
 
@@ -392,7 +391,6 @@ def _mismatch(cn: UUID = OTHER_UUID) -> DeviceAuthResult:
         device_cert_subject="CN=LEADER",
         trust_root="Test Root CA",
         tls_cert_cn=str(cn),
-        hash_algorithm="sha256",
     )
 
 

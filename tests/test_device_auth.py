@@ -143,7 +143,6 @@ def test_valid_chain_one_intermediate(pki: TestPKI) -> None:
     assert result.device_cert_subject == "CN=TEST FA8FCA000000,O=Test"
     assert result.tls_cert_cn == str(TEST_UUID)
     assert result.uuid_checked
-    assert result.hash_algorithm == "sha256"
 
 
 def test_zero_intermediates(pki: TestPKI) -> None:
@@ -521,14 +520,12 @@ def test_sha1_response_hash(pki: TestPKI) -> None:
     """Test a reply signed with SHA-1 is accepted."""
     result = _verify(pki, _reply(pki, hash_alg=SHA1))
     assert result.status is DeviceAuthStatus.VERIFIED
-    assert result.hash_algorithm == "sha1"
 
 
 def test_hash_field_absent_defaults_sha1(pki: TestPKI) -> None:
     """Test a reply without a hash algorithm is verified as SHA-1."""
     result = _verify(pki, _reply(pki, hash_alg=None))
     assert result.status is DeviceAuthStatus.VERIFIED
-    assert result.hash_algorithm == "sha1"
 
 
 def test_hash_mismatch(pki: TestPKI) -> None:

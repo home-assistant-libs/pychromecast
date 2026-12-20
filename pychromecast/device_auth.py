@@ -226,8 +226,6 @@ class DeviceAuthResult:
     tls_cert_cn: str | None = None
     # True if the TLS certificate was checked against the expected UUID
     uuid_checked: bool = False
-    # Hash algorithm of the reply's signature, "sha256" or "sha1"
-    hash_algorithm: str | None = None
 
     @property
     def verified(self) -> bool:
@@ -261,16 +259,6 @@ class DeviceAuthResult:
         if failure_class is DeviceAuthFailureClass.TRANSIENT:
             return f"{self.status} ({self.detail})"
         return self.detail
-
-    @property
-    def tls_cert_uuid(self) -> UUID | None:
-        """Return the common name of the TLS certificate as a UUID, if it is one."""
-        if self.tls_cert_cn is None:
-            return None
-        try:
-            return UUID(self.tls_cert_cn)
-        except ValueError:
-            return None
 
 
 @dataclass(frozen=True)
@@ -336,6 +324,16 @@ def _common_name(name: x509.Name) -> str | None:
         if isinstance(attribute.value, str):
             return attribute.value
     return None
+
+
+def _as_uuid(value: str | None) -> UUID | None:
+    """Return value as a UUID, None if it isn't one."""
+    if value is None:
+        return None
+    try:
+        return UUID(value)
+    except ValueError:
+        return None
 
 
 def _subject(cert: x509.Certificate) -> str:
@@ -697,12 +695,12 @@ def _verify(
         device_cert_subject=_subject(leaf),
         trust_root=_common_name(path[-1].subject),
         tls_cert_cn=_common_name(tls_cert.subject),
-        hash_algorithm=hash_algorithm.name,
     )
     # The identity is checked last, a mismatch means the device is genuine
     if expected_uuid is None:
         return result
-    if result.tls_cert_uuid is None:
+    tls_cert_uuid = _as_uuid(result.tls_cert_cn)
+    if tls_cert_uuid is None:
         return replace(
             result,
             status=DeviceAuthStatus.UUID_MISMATCH,
@@ -711,7 +709,7 @@ def _verify(
                 f"expected {expected_uuid}"
             ),
         )
-    if result.tls_cert_uuid != expected_uuid:
+    if tls_cert_uuid != expected_uuid:
         return replace(
             result,
             status=DeviceAuthStatus.UUID_MISMATCH,
