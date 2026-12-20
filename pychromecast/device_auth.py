@@ -265,15 +265,14 @@ class DeviceAuthResult:
 class DeviceAuthSettings:
     """How a socket client authenticates the device it connects to.
 
-    :param enabled: Authenticate the device on every connect, and don't talk to
-                    a device which is not genuine. If False, any device is
-                    talked to and its identity is not verified.
+    The device is authenticated on every connect, and a device which is not
+    genuine is not talked to.
+
     :param expected_uuid: The UUID of the device. If set, a device whose TLS
                           certificate is for another UUID fails authentication.
                           None to not check the identity, as for a cast group.
     """
 
-    enabled: bool = True
     expected_uuid: UUID | None = None
 
 

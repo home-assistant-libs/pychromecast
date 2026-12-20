@@ -145,9 +145,9 @@ def make_client_fixture() -> Generator[Callable[..., SocketClient]]:
             "retry_wait": 0.01,
             "services": {HostServiceInfo("192.0.2.1", 8009)},
             "zconf": None,
-            "device_auth": DeviceAuthSettings(
-                enabled=auth_enabled, expected_uuid=expected_uuid
-            ),
+            "device_auth": DeviceAuthSettings(expected_uuid=expected_uuid)
+            if auth_enabled
+            else None,
         }
         options.update(kwargs)
         if trust_roots is not None:
@@ -493,8 +493,8 @@ def test_opt_out_skips_handshake(
     assert status.device_auth is None
 
 
-def test_default_is_enabled() -> None:
-    """Test device authentication is enabled by default."""
+def test_default_is_disabled() -> None:
+    """Test SocketClient doesn't authenticate the device by default."""
     client = SocketClient(
         cast_type="cast",
         tries=1,
@@ -504,9 +504,7 @@ def test_default_is_enabled() -> None:
         zconf=None,
     )
     try:
-        assert client.device_auth == DeviceAuthSettings()
-        assert client.device_auth.enabled
-        assert client.device_auth.expected_uuid is None
+        assert client.device_auth is None
     finally:
         _close_client(client)
 

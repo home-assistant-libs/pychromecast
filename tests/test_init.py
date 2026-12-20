@@ -38,9 +38,12 @@ def test_chromecast_device_auth(kwargs: dict[str, Any], device_auth: bool) -> No
     """Test Chromecast passes the device auth options to the socket client."""
     with patch("pychromecast.socket_client.SocketClient") as socket_client:
         pychromecast.Chromecast(_cast_info(), **kwargs)
-    assert socket_client.call_args.kwargs[
-        "device_auth"
-    ] == pychromecast.DeviceAuthSettings(enabled=device_auth, expected_uuid=TEST_UUID)
+    expected = (
+        pychromecast.DeviceAuthSettings(expected_uuid=TEST_UUID)
+        if device_auth
+        else None
+    )
+    assert socket_client.call_args.kwargs["device_auth"] == expected
 
 
 def test_chromecast_group_uuid_not_checked() -> None:
@@ -49,7 +52,7 @@ def test_chromecast_group_uuid_not_checked() -> None:
         pychromecast.Chromecast(_cast_info("group"))
     assert socket_client.call_args.kwargs[
         "device_auth"
-    ] == pychromecast.DeviceAuthSettings(enabled=True, expected_uuid=None)
+    ] == pychromecast.DeviceAuthSettings(expected_uuid=None)
 
 
 @pytest.mark.parametrize("device_auth", [True, False])

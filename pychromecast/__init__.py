@@ -371,11 +371,12 @@ class Chromecast(CastStatusListener):
             # A group is served by its current leader, which authenticates as
             # itself, so only check that a genuine device serves it
             device_auth=DeviceAuthSettings(
-                enabled=device_auth,
                 expected_uuid=None
                 if cast_info.cast_type == CAST_TYPE_GROUP
-                else cast_info.uuid,
-            ),
+                else cast_info.uuid
+            )
+            if device_auth
+            else None,
         )
 
         receiver_controller = self.socket_client.receiver_controller

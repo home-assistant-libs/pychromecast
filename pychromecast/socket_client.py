@@ -191,8 +191,8 @@ class SocketClient(threading.Thread, CastStatusListener):
                   The zeroconf instance may be obtained from the browser returned by
                   pychromecast.start_discovery().
     :param device_auth: How the device is authenticated, see
-                        device_auth.DeviceAuthSettings. None for the defaults:
-                        authenticated, without checking its identity.
+                        device_auth.DeviceAuthSettings. None to not authenticate
+                        the device: any device is talked to.
     """
 
     # pylint: disable-next=too-many-arguments
@@ -222,7 +222,7 @@ class SocketClient(threading.Thread, CastStatusListener):
         self.retry_wait = retry_wait or RETRY_TIME
         self.services = services
         self.zconf = zconf
-        self.device_auth = device_auth or DeviceAuthSettings()
+        self.device_auth = device_auth
 
         self.host = "unknown"
         self.port = 8009
@@ -267,7 +267,7 @@ class SocketClient(threading.Thread, CastStatusListener):
 
         self.receiver_controller.register_status_listener(self)
 
-        if not self.device_auth.enabled:
+        if self.device_auth is None:
             self.logger.info(
                 "Cast device authentication is disabled; "
                 "the identity of the device at %s is not verified",
@@ -507,7 +507,7 @@ class SocketClient(threading.Thread, CastStatusListener):
 
         Returns None if device authentication is disabled.
         """
-        if not self.device_auth.enabled:
+        if self.device_auth is None:
             return None
         result = authenticate(
             tls_socket,
