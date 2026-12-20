@@ -34,7 +34,6 @@ from .device_auth import (
     DEVICE_AUTH_TIMEOUT,
     DeviceAuthResult,
     DeviceAuthSettings,
-    DeviceAuthStatus,
     authenticate,
 )
 from .dial import get_host_from_service
@@ -501,12 +500,15 @@ class SocketClient(threading.Thread, CastStatusListener):
         self.logger.error("Failed to connect. No retries.")
         raise ChromecastConnectionError("Failed to connect")
 
-    def _authenticate_device(self, tls_socket: ssl.SSLSocket) -> DeviceAuthResult:
-        """Authenticate the device, raise DeviceAuthenticationError on failure."""
+    def _authenticate_device(
+        self, tls_socket: ssl.SSLSocket
+    ) -> DeviceAuthResult | None:
+        """Authenticate the device, raise DeviceAuthenticationError on failure.
+
+        Returns None if device authentication is disabled.
+        """
         if not self.device_auth.enabled:
-            return DeviceAuthResult(
-                DeviceAuthStatus.DISABLED, "device authentication disabled"
-            )
+            return None
         result = authenticate(
             tls_socket,
             expected_uuid=self.device_auth.expected_uuid,

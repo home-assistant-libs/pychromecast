@@ -137,8 +137,6 @@ class DeviceAuthStatus(StrEnum):
 
     # The device is genuine
     VERIFIED = "verified"
-    # Device authentication was disabled, nothing was checked
-    DISABLED = "disabled"
     # The device did not reply in time
     NO_REPLY = "no_reply"
     # The device closed the connection before replying

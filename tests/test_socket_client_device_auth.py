@@ -99,13 +99,18 @@ class StatusRecorder(ConnectionStatusListener):
         return [status.status for status in self.statuses]
 
 
-def _connect(client: SocketClient) -> DeviceAuthResult:
-    """Connect, return the device auth result of the connected status."""
+def _connect_status(client: SocketClient) -> ConnectionStatus:
+    """Connect, return the connected status."""
     recorder = StatusRecorder()
     client.register_connection_listener(recorder)
     client.initialize_connection()
     assert recorder.statuses[-1].status == CONNECTION_STATUS_CONNECTED
-    result = recorder.statuses[-1].device_auth
+    return recorder.statuses[-1]
+
+
+def _connect(client: SocketClient) -> DeviceAuthResult:
+    """Connect, return the device auth result of the connected status."""
+    result = _connect_status(client).device_auth
     assert result is not None
     return result
 
@@ -483,11 +488,11 @@ def test_opt_out_skips_handshake(
         patch.object(client.receiver_controller, "update_status") as update_status,
         patch.object(client.heartbeat_controller, "ping"),
     ):
-        result = _connect(client)
+        status = _connect_status(client)
     auth.assert_not_called()
     update_status.assert_called_once()
     assert client.is_connected
-    assert result.status is DeviceAuthStatus.DISABLED
+    assert status.device_auth is None
 
 
 def test_default_is_enabled() -> None:
@@ -863,10 +868,10 @@ def test_e2e_opt_out_talks_to_fake(
     """Test opting out connects to a device which would fail authentication."""
     receiver = receiver_factory("wrong_sig")
     client = _e2e_client(make_client, pki, receiver.port, auth_enabled=False)
-    result = _connect(client)
+    status = _connect_status(client)
 
     assert client.is_connected
-    assert result.status is DeviceAuthStatus.DISABLED
+    assert status.device_auth is None
     _wait_for(
         lambda: len(receiver.connections) == 1 and len(receiver.connections[0]) >= 1
     )
@@ -1024,7 +1029,7 @@ def test_setup_failure_after_auth_is_not_auth_failure(
     caplog: pytest.LogCaptureFixture,
     auth_enabled: bool,
 ) -> None:
-    """Test a failure after DISABLED or VERIFIED ends with the generic error."""
+    """Test a failure after disabled or verified auth ends with the generic error."""
     client = make_client(auth_enabled=auth_enabled)
     with (
         patch("pychromecast.socket_client.authenticate", return_value=VERIFIED),

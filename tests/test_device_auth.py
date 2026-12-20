@@ -786,7 +786,6 @@ def test_failure_classes() -> None:
     """Test the class of every status, as specified."""
     expected = {
         DeviceAuthStatus.VERIFIED: None,
-        DeviceAuthStatus.DISABLED: None,
         DeviceAuthStatus.UUID_MISMATCH: DeviceAuthFailureClass.WRONG_IDENTITY,
         DeviceAuthStatus.CHAIN_UNTRUSTED: DeviceAuthFailureClass.NOT_GENUINE,
         DeviceAuthStatus.SIGNATURE_INVALID: DeviceAuthFailureClass.NOT_GENUINE,
@@ -812,7 +811,6 @@ def test_failure_classes() -> None:
     ("status", "message"),
     [
         (DeviceAuthStatus.VERIFIED, "the detail"),
-        (DeviceAuthStatus.DISABLED, "the detail"),
         (
             DeviceAuthStatus.UUID_MISMATCH,
             "the device is genuine, but the detail. Another device may be using "
