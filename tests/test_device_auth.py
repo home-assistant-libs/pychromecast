@@ -91,7 +91,7 @@ def _verify(
     pki: TestPKI,
     reply: CastMessage,
     *,
-    peer_cert_der: bytes | None = _UNSET,
+    peer_cert_der: bytes = _UNSET,
     expected_uuid: UUID | None = TEST_UUID,
     trust_roots: list | None = _UNSET,
     now: Any = NOW,
@@ -463,12 +463,6 @@ def test_unparsable_tls_cert(pki: TestPKI) -> None:
     result = _tls_reply(pki, b"not a certificate")
     assert result.status is DeviceAuthStatus.TLS_CERT_MALFORMED
     assert result.failure_class is DeviceAuthFailureClass.NOT_GENUINE
-
-
-def test_no_peer_cert(pki: TestPKI) -> None:
-    """Test a device without a TLS certificate."""
-    result = _verify(pki, _reply(pki), peer_cert_der=None)
-    assert result.status is DeviceAuthStatus.TLS_CERT_MALFORMED
 
 
 def test_auth_error_reply(pki: TestPKI) -> None:

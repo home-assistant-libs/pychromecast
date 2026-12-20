@@ -420,14 +420,6 @@ def _response_hash(response: AuthResponse) -> hashes.HashAlgorithm:
     return hash_factory()
 
 
-def _parse_tls_cert(peer_cert_der: bytes | None) -> x509.Certificate:
-    """Parse the TLS certificate."""
-    status = DeviceAuthStatus.TLS_CERT_MALFORMED
-    if peer_cert_der is None:
-        raise _AuthFailure(status, "the device did not present a TLS certificate")
-    return _parse_cert(peer_cert_der, status, "TLS certificate")
-
-
 def _signed_by(child: x509.Certificate, issuer: x509.Certificate) -> bool:
     """Return True if issuer's key signed child.
 
@@ -676,7 +668,7 @@ def _usable_path(
 def _verify(
     reply: CastMessage,
     nonce: bytes,
-    peer_cert_der: bytes | None,
+    peer_cert_der: bytes,
     expected_uuid: UUID | None,
     roots: Sequence[x509.Certificate],
     now: datetime,
@@ -688,8 +680,9 @@ def _verify(
     """
     response = _parse_response(reply, nonce)
     hash_algorithm = _response_hash(response)
-    tls_cert = _parse_tls_cert(peer_cert_der)
-    assert peer_cert_der is not None  # Checked by _parse_tls_cert
+    tls_cert = _parse_cert(
+        peer_cert_der, DeviceAuthStatus.TLS_CERT_MALFORMED, "TLS certificate"
+    )
     paths = _candidate_chain_paths(response, roots)
     # All paths start with the device certificate, which signed the reply
     leaf = paths[0][0]
@@ -734,7 +727,7 @@ def verify_auth_reply(
     reply: CastMessage,
     *,
     nonce: bytes,
-    peer_cert_der: bytes | None,
+    peer_cert_der: bytes,
     expected_uuid: UUID | None,
     trust_roots: Sequence[x509.Certificate] | None = None,
     now: datetime | None = None,
