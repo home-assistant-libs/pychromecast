@@ -522,7 +522,11 @@ class SocketClient(threading.Thread, CastStatusListener):
             except PyChromecastStopped:
                 return
 
-            except (ChromecastConnectionClosed, ChromecastConnectionError) as exc:
+            except (
+                ChromecastConnectionClosed,
+                ChromecastConnectionError,
+                NotConnected,
+            ) as exc:
                 self.logger.debug("%s, reconnecting", exc)
 
             except Exception:  # pylint: disable=broad-except

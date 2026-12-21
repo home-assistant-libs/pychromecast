@@ -8,6 +8,7 @@ import socket
 import ssl
 from struct import pack, unpack
 import threading
+import time
 from unittest.mock import MagicMock, Mock, PropertyMock, patch
 
 import pytest
@@ -1026,6 +1027,8 @@ def test_write_error_closes_connection(socket_client: SocketClient) -> None:
     FakeSocket(socket_client, error=socket.error("broken"))
     socket_client._open_channels.append("receiver-0")  # pylint: disable=protected-access
     socket_client.heartbeat_controller.reset()
+    # No ping is due
+    socket_client.heartbeat_controller.last_ping = time.time()
 
     socket_client.send_message("receiver-0", "urn:x-cast:test", {})
 
@@ -1051,3 +1054,31 @@ def test_lost_connection_writes_nothing(socket_client: SocketClient) -> None:
         socket_client.run()
 
     assert not sock.sent
+
+
+def test_ping_after_write_error_reconnects(
+    socket_client: SocketClient, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Test a ping failing after a failed write is a lost connection."""
+    FakeSocket(socket_client, error=socket.error("broken"))
+    socket_client._open_channels.append("receiver-0")  # pylint: disable=protected-access
+    socket_client.heartbeat_controller.reset()
+    socket_client.send_message("receiver-0", "urn:x-cast:test", {})
+
+    with (
+        patch.object(
+            socket_client,
+            "initialize_connection",
+            side_effect=[None, PyChromecastStopped()],
+        ) as initialize_connection,
+        caplog.at_level(logging.DEBUG, logger="pychromecast"),
+    ):
+        socket_client.run()
+
+    assert any(
+        record.levelno == logging.DEBUG
+        and record.getMessage().endswith("is connecting..., reconnecting")
+        for record in caplog.records
+    )
+    assert all(record.levelno < logging.ERROR for record in caplog.records)
+    assert initialize_connection.call_count == 2
