@@ -198,11 +198,6 @@ class SocketClient(threading.Thread, CastStatusListener):
 
         self.logger = _SocketClientLogger(logging.getLogger(__name__), self)
 
-        # Backoff per service, kept until the service connects
-        self._retries: dict[HostServiceInfo | MDNSServiceInfo, dict[str, float]] = {}
-        # The service of the current connection
-        self._service: HostServiceInfo | MDNSServiceInfo | None = None
-
         self.cast_type = cast_type
         self.fn: str | None = None  # pylint:disable=invalid-name
         self.tries = tries
@@ -264,26 +259,36 @@ class SocketClient(threading.Thread, CastStatusListener):
         tries = self.tries
         retry_log_fun = self.logger.info
 
+        # Dict keeping track of individual retry delay for each named service
+        retries: dict[HostServiceInfo | MDNSServiceInfo, dict[str, float]] = {}
+
+        def mdns_backoff(
+            service: HostServiceInfo | MDNSServiceInfo,
+            retry: dict[str, float],
+        ) -> None:
+            """Exponentional backoff for service name mdns lookups."""
+            now = time.time()
+            retry["next_retry"] = now + retry["delay"]
+            retry["delay"] = min(retry["delay"] * 2, 300)
+            retries[service] = retry
+
         while tries is None or tries > 0:
             # Prune retries dict
-            self._retries = {
-                key: self._retries[key]
+            retries = {
+                key: retries[key]
                 for key in self.services.copy()
-                if (key is not None and key in self._retries)
+                if (key is not None and key in retries)
             }
 
-            attempted = skipped = False
             for service in self.services.copy():
                 if self.stop.is_set():
                     raise PyChromecastStopped("Socket client's thread is stopped.")
                 now = time.time()
-                retry = self._retries.get(
+                retry = retries.get(
                     service, {"delay": self.retry_wait, "next_retry": now}
                 )
                 if now < retry["next_retry"]:
-                    skipped = True
                     continue
-                attempted = True
                 try:
                     self._report_connection_status(
                         ConnectionStatus(
@@ -319,7 +324,7 @@ class SocketClient(threading.Thread, CastStatusListener):
                                 service,
                             )
                         )
-                        self._backoff(service)
+                        mdns_backoff(service, retry)
                         # If zeroconf fails to receive the necessary data,
                         # try next service
                         continue
@@ -340,8 +345,6 @@ class SocketClient(threading.Thread, CastStatusListener):
                         self.socket, selectors.EVENT_READ
                     )
                     self.connecting = False
-                    self._service = service
-                    self._retries.pop(service, None)
                     self._report_connection_status(
                         ConnectionStatus(
                             CONNECTION_STATUS_CONNECTED,
@@ -382,13 +385,11 @@ class SocketClient(threading.Thread, CastStatusListener):
                         service,
                         retry["delay"],
                     )
-                    self._backoff(service)
+                    mdns_backoff(service, retry)
                     retry_log_fun = self.logger.debug
 
-            # A round which only skipped services in backoff isn't a try
-            waiting = skipped and not attempted
             # Only sleep if we have another retry remaining
-            if tries is None or tries > 1 or waiting:
+            if tries is None or tries > 1:
                 self.logger.debug(
                     "Not connected, sleeping for %.1fs. Services: %s",
                     self.retry_wait,
@@ -397,18 +398,11 @@ class SocketClient(threading.Thread, CastStatusListener):
                 if self.stop.wait(self.retry_wait):
                     raise PyChromecastStopped("Socket client's thread is stopped.")
 
-            if tries and not waiting:
+            if tries:
                 tries -= 1
 
         self.logger.debug("Failed to connect. No retries.")
         raise ChromecastConnectionError("Failed to connect")
-
-    def _backoff(self, service: HostServiceInfo | MDNSServiceInfo) -> None:
-        """Don't try a service again until its delay has passed, doubling it."""
-        retry = self._retries.get(service, {"delay": self.retry_wait})
-        retry["next_retry"] = time.time() + retry["delay"]
-        retry["delay"] = min(retry["delay"] * 2, 300)
-        self._retries[service] = retry
 
     def _close_socket(self) -> None:
         """Close the socket to the Chromecast, if any."""
@@ -520,6 +514,7 @@ class SocketClient(threading.Thread, CastStatusListener):
             except PyChromecastStopped:
                 return
 
+            delay = 0.0
             try:
                 while not self.stop.is_set():
                     self._run_once()
@@ -531,16 +526,17 @@ class SocketClient(threading.Thread, CastStatusListener):
                 self.logger.debug("%s, reconnecting", exc)
 
             except Exception:  # pylint: disable=broad-except
-                # Wait before connecting to the service again
-                if self._service is not None:
-                    self._backoff(self._service)
                 self.logger.exception(
                     "Unhandled exception in worker thread, attempting reconnect"
                 )
+                # A bug could repeat on each connection, don't reconnect at once
+                delay = self.retry_wait
 
             if self.stop.is_set():
                 return
             self._connection_lost()
+            if self.stop.wait(delay):
+                return
 
     def run(self) -> None:
         """Connect to the cast and start polling the socket."""
