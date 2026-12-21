@@ -103,6 +103,11 @@ class FakeSocket:
         """Record the timeout."""
         self.timeout = timeout
 
+    def shutdown(self, _how: int) -> None:
+        """Wake the selector, then read the end of the stream."""
+        self.reads.append(b"")
+        self._pair[1].send(b"x")
+
     def sendall(self, data: bytes) -> None:
         """Record a written message."""
         self.locked.append(_lock_held(self._client))
@@ -383,7 +388,7 @@ def test_callback_write_error_runs_unlocked(socket_client: SocketClient) -> None
     callback.assert_called_once_with(False, None)
     assert locked == [False]
     assert not socket_client._request_callbacks  # pylint: disable=protected-access
-    assert socket_client._force_recon  # pylint: disable=protected-access
+    assert socket_client.connecting
 
 
 def test_connect_wraps_before_registering(socket_client: SocketClient) -> None:
@@ -508,13 +513,11 @@ def test_stopped_during_worker_does_not_log_exception() -> None:
     client.heartbeat_controller = Mock()
     client.logger = Mock()
     client._cleanup = Mock()
-    client._force_recon = False
 
     client.run()
 
     client._run_once.assert_called_once()
     client.logger.exception.assert_not_called()
-    assert client._force_recon is False
     client._cleanup.assert_called_once()
 
 
@@ -624,13 +627,11 @@ def test_stopped_exception_exits_worker() -> None:
     client.heartbeat_controller = Mock()
     client.logger = Mock()
     client._cleanup = Mock()
-    client._force_recon = False
 
     client.run()
 
     client._run_once.assert_called_once()
     client.logger.exception.assert_not_called()
-    assert client._force_recon is False
     client._cleanup.assert_called_once()
 
 
@@ -855,7 +856,7 @@ def test_socket_error_logged_without_traceback(
     """Test a socket error is logged on one line at info, the traceback at debug."""
 
     def connect() -> None:
-        socket_client._force_recon = False  # pylint: disable=protected-access
+        socket_client.connecting = False
 
     with (
         patch.object(
@@ -890,7 +891,7 @@ def test_connection_reset_logged_at_debug(
     """Test a connection reset is logged at debug, and reconnects."""
 
     def connect() -> None:
-        socket_client._force_recon = False  # pylint: disable=protected-access
+        socket_client.connecting = False
 
     with (
         patch.object(
@@ -1035,7 +1036,8 @@ def test_connection_backoff_kept_until_connected(socket_client: SocketClient) ->
 @pytest.mark.parametrize("cause", ["heartbeat", "write"])
 def test_lost_connection_reconnects(socket_client: SocketClient, cause: str) -> None:
     """Test a lost connection is torn down and reported, then reconnected."""
-    FakeSocket(socket_client)
+    sock = FakeSocket(socket_client)
+    socket_client.heartbeat_controller.reset()
     listener = MagicMock()
     socket_client.register_connection_listener(listener)
     callback = MagicMock()
@@ -1056,8 +1058,9 @@ def test_lost_connection_reconnects(socket_client: SocketClient, cause: str) -> 
             ):
                 run_once_real()
         else:
-            # A sender failed to write
-            socket_client._force_recon = True  # pylint: disable=protected-access
+            sock._error = OSError("broken")  # pylint: disable=protected-access
+            socket_client.send_message("receiver-0", "urn:x-cast:test", {})
+            run_once_real()
 
     run_once_real = socket_client._run_once  # pylint: disable=protected-access
     with (
@@ -1087,3 +1090,35 @@ def test_connection_without_services_uses_tries(socket_client: SocketClient) -> 
         socket_client.initialize_connection()
 
     wait.assert_called_once_with(socket_client.retry_wait)
+
+
+def test_write_error_closes_connection(socket_client: SocketClient) -> None:
+    """Test a failed write closes the connection, and senders fail fast."""
+    FakeSocket(socket_client, error=socket.error("broken"))
+    socket_client._open_channels.append("receiver-0")  # pylint: disable=protected-access
+    socket_client.heartbeat_controller.reset()
+
+    socket_client.send_message("receiver-0", "urn:x-cast:test", {})
+
+    with pytest.raises(NotConnected):
+        socket_client.send_message("receiver-0", "urn:x-cast:test", {})
+    with pytest.raises(ChromecastConnectionClosed):
+        socket_client._run_once()  # pylint: disable=protected-access
+
+
+def test_lost_connection_writes_nothing(socket_client: SocketClient) -> None:
+    """Test the channels of a lost connection are closed without writing."""
+    sock = FakeSocket(socket_client)
+    socket_client._open_channels.append("receiver-0")  # pylint: disable=protected-access
+
+    with (
+        patch.object(
+            socket_client,
+            "initialize_connection",
+            side_effect=[None, PyChromecastStopped()],
+        ),
+        patch.object(socket_client, "_run_once", side_effect=OSError("broken")),
+    ):
+        socket_client.run()
+
+    assert not sock.sent
