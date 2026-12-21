@@ -505,7 +505,7 @@ def test_stopped_during_worker_does_not_log_exception() -> None:
     client.port = 8009
 
     client.stop = Mock()
-    client.stop.is_set.side_effect = [False, True, True]
+    client.stop.is_set.side_effect = [False, False, True]
     client._run_once = Mock(
         side_effect=PyChromecastStopped("Socket client's thread is stopped.")
     )
@@ -550,10 +550,11 @@ def test_unexpected_connection_error_cleans_up(socket_client: SocketClient) -> N
         patch.object(
             socket_client, "initialize_connection", side_effect=RuntimeError("boom")
         ),
-        pytest.raises(RuntimeError),
+        patch.object(socket_client.logger, "exception") as log_exception,
     ):
         socket_client.run()
 
+    log_exception.assert_called_once()
     assert socket_client.is_stopped
     listener.new_connection_status.assert_called_once()
     assert (
@@ -562,51 +563,28 @@ def test_unexpected_connection_error_cleans_up(socket_client: SocketClient) -> N
     )
 
 
-def test_reconnect_waits_after_unexpected_error(socket_client: SocketClient) -> None:
-    """Test the connection is lost, then the reconnect waits until stopped."""
+def test_unexpected_error_stops(socket_client: SocketClient) -> None:
+    """Test an unexpected error tears down the connection, then stops the client."""
     FakeSocket(socket_client)
-    socket_client.retry_wait = 30
     listener = MagicMock()
     socket_client.register_connection_listener(listener)
     callback = MagicMock()
     socket_client._request_callbacks[1] = callback  # pylint: disable=protected-access
-    run_once = socket_client._run_once  # pylint: disable=protected-access
-    connect = socket_client.initialize_connection
-    calls = {"connect": 0, "run_once": 0}
-    waited: list[tuple[float, bool, list[str]]] = []
-
-    def initialize_connection() -> None:
-        calls["connect"] += 1
-        # Already connected the first time
-        if calls["connect"] > 1:
-            connect()
-
-    def run_once_or_fail() -> None:
-        calls["run_once"] += 1
-        if calls["run_once"] == 1:
-            raise RuntimeError("Unexpected")
-        assert calls["run_once"] == 2
-        run_once()
-
-    def stop(timeout: float) -> bool:
-        statuses = [c.args[0].status for c in listener.new_connection_status.mock_calls]
-        waited.append((timeout, socket_client.is_connected, statuses))
-        callback.assert_called_once_with(False, None)
-        socket_client.stop.set()
-        return True
 
     with (
+        patch.object(socket_client, "initialize_connection") as initialize_connection,
         patch.object(
-            socket_client, "initialize_connection", side_effect=initialize_connection
+            socket_client, "_run_once", side_effect=RuntimeError("Unexpected")
         ),
-        patch.object(socket_client, "_run_once", side_effect=run_once_or_fail),
-        patch.object(socket_client.stop, "wait", side_effect=stop),
-        patch("socket.create_connection") as create_connection,
+        patch.object(socket_client.logger, "exception") as log_exception,
     ):
         socket_client.run()
 
-    assert waited == [(30, False, [CONNECTION_STATUS_LOST])]
-    create_connection.assert_not_called()
+    initialize_connection.assert_called_once()
+    log_exception.assert_called_once()
+    statuses = [c.args[0].status for c in listener.new_connection_status.mock_calls]
+    assert statuses == [CONNECTION_STATUS_LOST, CONNECTION_STATUS_DISCONNECTED]
+    callback.assert_called_once_with(False, None)
     assert socket_client.is_stopped
 
 
@@ -619,7 +597,7 @@ def test_stopped_exception_exits_worker() -> None:
     client.port = 8009
 
     client.stop = Mock()
-    client.stop.is_set.side_effect = [False, False]
+    client.stop.is_set.side_effect = [False, False, True]
     client._run_once = Mock(
         side_effect=PyChromecastStopped("Socket client's thread is stopped.")
     )

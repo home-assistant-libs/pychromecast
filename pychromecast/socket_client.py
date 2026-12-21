@@ -501,7 +501,7 @@ class SocketClient(threading.Thread, CastStatusListener):
     def _run(self) -> None:
         """Connect and poll the socket, and reconnect when lost, until stopped."""
         self.logger.debug("Thread started...")
-        while True:
+        while not self.stop.is_set():
             try:
                 self.initialize_connection()
             except ChromecastConnectionError:
@@ -514,7 +514,6 @@ class SocketClient(threading.Thread, CastStatusListener):
             except PyChromecastStopped:
                 return
 
-            delay = 0.0
             try:
                 while not self.stop.is_set():
                     self._run_once()
@@ -529,23 +528,15 @@ class SocketClient(threading.Thread, CastStatusListener):
             ) as exc:
                 self.logger.debug("%s, reconnecting", exc)
 
-            except Exception:  # pylint: disable=broad-except
-                self.logger.exception(
-                    "Unhandled exception in worker thread, attempting reconnect"
-                )
-                # A bug could repeat on each connection, don't reconnect at once
-                delay = self.retry_wait
-
-            if self.stop.is_set():
-                return
-            self._connection_lost()
-            if self.stop.wait(delay):
-                return
+            finally:
+                self._connection_lost()
 
     def run(self) -> None:
         """Connect to the cast and start polling the socket."""
         try:
             self._run()
+        except Exception:  # pylint: disable=broad-except
+            self.logger.exception("Unhandled exception in worker thread, stopping")
         finally:
             self._cleanup()
             self.logger.debug("Thread done...")
@@ -587,6 +578,8 @@ class SocketClient(threading.Thread, CastStatusListener):
 
     def _connection_lost(self) -> None:
         """Tear down a lost connection, and report it."""
+        if self.stop.is_set():
+            return
         # Senders fail fast instead of writing to the lost socket
         self.connecting = True
         self.receiver_controller.disconnected()
