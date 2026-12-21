@@ -527,16 +527,8 @@ class SocketClient(threading.Thread, CastStatusListener):
             except PyChromecastStopped:
                 return
 
-            except (
-                ChromecastConnectionClosed,
-                ChromecastConnectionError,
-                ConnectionResetError,
-            ) as exc:
+            except (ChromecastConnectionClosed, ChromecastConnectionError) as exc:
                 self.logger.debug("%s, reconnecting", exc)
-
-            except OSError as exc:
-                self.logger.info("Socket error, attempting reconnect: %s", exc)
-                self.logger.debug("Socket error", exc_info=True)
 
             except Exception:  # pylint: disable=broad-except
                 # Wait before connecting to the service again
@@ -742,6 +734,10 @@ class SocketClient(threading.Thread, CastStatusListener):
                 # The read is retried when TLS can write what it needs to, also
                 # waiting for reads would busy-loop while the socket is readable
                 events = selectors.EVENT_WRITE
+            except OSError as exc:
+                raise ChromecastConnectionError(
+                    f"Error reading from socket: {exc}"
+                ) from exc
             finally:
                 self.socket.settimeout(self.timeout)
 

@@ -74,7 +74,7 @@ class FakeSocket:
     ) -> None:
         self._client = client
         # Each item is a TLS record or an error, then it would block
-        self.reads: list[bytes | ssl.SSLError] = [data] if data else []
+        self.reads: list[bytes | OSError] = [data] if data else []
         self._error = error
         self.locked: list[bool] = []
         self.sent: list[CastMessage] = []
@@ -125,7 +125,7 @@ class FakeSocket:
         if not self.reads:
             raise ssl.SSLWantReadError
         record = self.reads.pop(0)
-        if isinstance(record, ssl.SSLError):
+        if isinstance(record, OSError):
             raise record
         chunk, rest = record[:bufsize], record[bufsize:]
         if rest:
@@ -849,22 +849,30 @@ def test_connection_stopped_before_connecting(
     assert all(record.levelno < logging.WARNING for record in caplog.records)
 
 
-@pytest.mark.parametrize("error", [OSError("Bad file descriptor"), ssl.SSLEOFError()])
-def test_socket_error_logged_without_traceback(
+@pytest.mark.parametrize(
+    "error",
+    [
+        ConnectionResetError(104, "Connection reset by peer"),
+        TimeoutError(110, "Connection timed out"),
+        ssl.SSLError(1, "Bad record"),
+    ],
+)
+def test_read_error_logged_at_debug(
     socket_client: SocketClient, caplog: pytest.LogCaptureFixture, error: OSError
 ) -> None:
-    """Test a socket error is logged on one line at info, the traceback at debug."""
-
-    def connect() -> None:
-        socket_client.connecting = False
+    """Test an error reading the socket is logged at debug, and reconnects."""
+    sock = FakeSocket(socket_client)
+    sock.reads.append(error)
+    # Make the fake socket readable
+    sock._pair[1].send(b"x")  # pylint: disable=protected-access
+    socket_client.heartbeat_controller.reset()
 
     with (
         patch.object(
-            socket_client, "initialize_connection", side_effect=connect
+            socket_client,
+            "initialize_connection",
+            side_effect=[None, PyChromecastStopped()],
         ) as initialize_connection,
-        patch.object(
-            socket_client, "_run_once", side_effect=[error, PyChromecastStopped()]
-        ),
         caplog.at_level(logging.DEBUG, logger="pychromecast.socket_client"),
     ):
         socket_client.run()
@@ -872,42 +880,12 @@ def test_socket_error_logged_without_traceback(
     [logged] = [
         record
         for record in caplog.records
-        if "Socket error, attempting reconnect" in record.getMessage()
+        if "Error reading from socket" in record.getMessage()
     ]
-    assert logged.levelno == logging.INFO
-    assert logged.exc_info is None
-    assert all(record.levelno < logging.WARNING for record in caplog.records)
-    assert any(
-        record.levelno == logging.DEBUG and record.exc_info is not None
-        for record in caplog.records
-    )
-    # Reconnected
-    assert initialize_connection.call_count == 2
-
-
-def test_connection_reset_logged_at_debug(
-    socket_client: SocketClient, caplog: pytest.LogCaptureFixture
-) -> None:
-    """Test a connection reset is logged at debug, and reconnects."""
-
-    def connect() -> None:
-        socket_client.connecting = False
-
-    with (
-        patch.object(
-            socket_client, "initialize_connection", side_effect=connect
-        ) as initialize_connection,
-        patch.object(
-            socket_client,
-            "_run_once",
-            side_effect=[ConnectionResetError(104, "Reset"), PyChromecastStopped()],
-        ),
-        caplog.at_level(logging.DEBUG, logger="pychromecast.socket_client"),
-    ):
-        socket_client.run()
-
-    assert any("Reset" in record.getMessage() for record in caplog.records)
+    assert logged.levelno == logging.DEBUG
+    assert str(error) in logged.getMessage()
     assert all(record.levelno < logging.INFO for record in caplog.records)
+    # Reconnected
     assert initialize_connection.call_count == 2
 
 
