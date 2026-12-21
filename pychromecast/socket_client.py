@@ -271,11 +271,9 @@ class SocketClient(threading.Thread, CastStatusListener):
     def initialize_connection(  # pylint:disable=too-many-statements, too-many-branches, too-many-locals
         self,
     ) -> None:
-        """Initialize a socket to a Chromecast, retrying as necessary.
-
-        Raises PyChromecastStopped when stopped.
-        """
+        """Initialize a socket to a Chromecast, retrying as necessary."""
         tries = self.tries
+
         retry_log_fun = self.logger.info
 
         # Dict keeping track of individual retry delay for each named service
@@ -650,10 +648,7 @@ class SocketClient(threading.Thread, CastStatusListener):
             )
 
     def _cleanup(self) -> None:
-        """Cleanup open channels and handlers
-
-        Stops the client, it can't be used once the worker is done.
-        """
+        """Cleanup open channels and handlers"""
         self.stop.set()
         # disconnect_channel removes the channel from the list
         for channel in list(self._open_channels):

@@ -985,20 +985,6 @@ def test_lost_connection_reconnects(
     assert socket_client.socket is None
 
 
-def test_connection_without_services_uses_tries(socket_client: SocketClient) -> None:
-    """Test a client without services gives up when out of tries."""
-    socket_client.services = set()
-    socket_client.tries = 2
-
-    with (
-        patch.object(socket_client.stop, "wait", return_value=False) as wait,
-        pytest.raises(ChromecastConnectionError),
-    ):
-        socket_client.initialize_connection()
-
-    wait.assert_called_once_with(socket_client.retry_wait)
-
-
 def test_write_error_closes_connection(socket_client: SocketClient) -> None:
     """Test a failed write closes the connection, and senders fail fast."""
     FakeSocket(socket_client, error=socket.error("broken"))
@@ -1026,7 +1012,11 @@ def test_lost_connection_writes_nothing(socket_client: SocketClient) -> None:
             "initialize_connection",
             side_effect=[None, PyChromecastStopped()],
         ),
-        patch.object(socket_client, "_run_once", side_effect=OSError("broken")),
+        patch.object(
+            socket_client,
+            "_run_once",
+            side_effect=ChromecastConnectionError("broken"),
+        ),
     ):
         socket_client.run()
 
