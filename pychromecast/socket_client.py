@@ -527,8 +527,12 @@ class SocketClient(threading.Thread, CastStatusListener):
             except PyChromecastStopped:
                 return
 
-            except (ChromecastConnectionClosed, ConnectionResetError) as exc:
-                self.logger.debug("%s", exc)
+            except (
+                ChromecastConnectionClosed,
+                ChromecastConnectionError,
+                ConnectionResetError,
+            ) as exc:
+                self.logger.debug("%s, reconnecting", exc)
 
             except OSError as exc:
                 self.logger.info("Socket error, attempting reconnect: %s", exc)
@@ -557,8 +561,7 @@ class SocketClient(threading.Thread, CastStatusListener):
     def _run_once(self) -> None:
         """Receive from the socket and handle data."""
         if self.heartbeat_controller.is_expired():
-            self.logger.info("Heartbeat timeout, resetting connection")
-            raise ChromecastConnectionClosed("Heartbeat timeout")
+            raise ChromecastConnectionError("Heartbeat timeout")
 
         assert self.socket is not None
 

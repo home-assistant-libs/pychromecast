@@ -1034,7 +1034,9 @@ def test_connection_backoff_kept_until_connected(socket_client: SocketClient) ->
 
 
 @pytest.mark.parametrize("cause", ["heartbeat", "write"])
-def test_lost_connection_reconnects(socket_client: SocketClient, cause: str) -> None:
+def test_lost_connection_reconnects(
+    socket_client: SocketClient, caplog: pytest.LogCaptureFixture, cause: str
+) -> None:
     """Test a lost connection is torn down and reported, then reconnected."""
     sock = FakeSocket(socket_client)
     socket_client.heartbeat_controller.reset()
@@ -1068,10 +1070,17 @@ def test_lost_connection_reconnects(socket_client: SocketClient, cause: str) -> 
             socket_client, "initialize_connection", side_effect=initialize_connection
         ),
         patch.object(socket_client, "_run_once", side_effect=run_once),
+        caplog.at_level(logging.DEBUG, logger="pychromecast.socket_client"),
     ):
         socket_client.run()
 
     assert calls == 2
+    if cause == "heartbeat":
+        [logged] = [
+            record for record in caplog.records if "Heartbeat" in record.getMessage()
+        ]
+        assert logged.levelno == logging.DEBUG
+        assert logged.getMessage().endswith("Heartbeat timeout, reconnecting")
     statuses = [c.args[0].status for c in listener.new_connection_status.mock_calls]
     assert statuses == [CONNECTION_STATUS_LOST, CONNECTION_STATUS_DISCONNECTED]
     callback.assert_called_once_with(False, None)
