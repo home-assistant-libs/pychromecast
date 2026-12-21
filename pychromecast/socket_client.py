@@ -613,7 +613,10 @@ class SocketClient(threading.Thread, CastStatusListener):
             if REQUEST_ID in data and (
                 callback_function := self._request_callbacks.pop(data[REQUEST_ID], None)
             ):
-                callback_function(True, data)
+                try:
+                    callback_function(True, data)
+                except Exception:  # pylint: disable=broad-except
+                    self.logger.exception("Unhandled exception in callback function")
 
         if self.stop.is_set():
             return 1
@@ -1021,7 +1024,13 @@ class SocketClient(threading.Thread, CastStatusListener):
         for namespace in self.app_namespaces:
             if namespace in self._handlers:
                 for handler in set(self._handlers[namespace]):
-                    handler.channel_disconnected()
+                    try:
+                        handler.channel_disconnected()
+                    except Exception:  # pylint: disable=broad-except
+                        self.logger.exception(
+                            "Exception caught while disconnecting controller %s",
+                            type(handler).__name__,
+                        )
 
         self.app_namespaces = []
         self.destination_id = None
