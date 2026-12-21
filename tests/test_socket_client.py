@@ -21,7 +21,12 @@ from pychromecast.generated.cast_channel_pb2 import (  # pylint: disable=no-name
     CastMessage,
 )
 from pychromecast.models import HostServiceInfo
-from pychromecast.socket_client import NS_CONNECTION, SocketClient, _SocketClientLogger
+from pychromecast.socket_client import (
+    CONNECTION_STATUS_LOST,
+    NS_CONNECTION,
+    SocketClient,
+    _SocketClientLogger,
+)
 
 
 def _lock_held(client: SocketClient) -> bool:
@@ -695,3 +700,36 @@ def test_callback_exception_keeps_connection(
     log_exception.assert_called_once()
     assert not socket_client._force_recon  # pylint: disable=protected-access
     assert not socket_client.is_stopped
+
+
+def test_channel_disconnected_exception_keeps_reconnecting(
+    socket_client: SocketClient,
+) -> None:
+    """Test an exception from a handler told about a closed channel is logged.
+
+    The other handlers are told, and the lost connection is reported and
+    reconnected.
+    """
+    FakeSocket(socket_client)
+    socket_client._open_channels.append("transport-1")  # pylint: disable=protected-access
+    socket_client.app_namespaces = ["urn:x-cast:test"]
+    failing = MagicMock(namespace="urn:x-cast:test")
+    failing.channel_disconnected.side_effect = RuntimeError("boom")
+    other = MagicMock(namespace="urn:x-cast:test")
+    socket_client.register_handler(failing)
+    socket_client.register_handler(other)
+    listener = MagicMock()
+    socket_client.register_connection_listener(listener)
+    socket_client._force_recon = True  # pylint: disable=protected-access
+
+    with (
+        patch.object(socket_client, "initialize_connection") as initialize_connection,
+        patch.object(socket_client.logger, "exception") as log_exception,
+    ):
+        socket_client._run_once()  # pylint: disable=protected-access
+
+    log_exception.assert_called_once()
+    other.channel_disconnected.assert_called_once()
+    statuses = [c.args[0].status for c in listener.new_connection_status.mock_calls]
+    assert statuses == [CONNECTION_STATUS_LOST]
+    initialize_connection.assert_called_once()

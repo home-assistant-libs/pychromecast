@@ -1024,7 +1024,13 @@ class SocketClient(threading.Thread, CastStatusListener):
         for namespace in self.app_namespaces:
             if namespace in self._handlers:
                 for handler in set(self._handlers[namespace]):
-                    handler.channel_disconnected()
+                    try:
+                        handler.channel_disconnected()
+                    except Exception:  # pylint: disable=broad-except
+                        self.logger.exception(
+                            "Exception caught while disconnecting controller %s",
+                            type(handler).__name__,
+                        )
 
         self.app_namespaces = []
         self.destination_id = None
