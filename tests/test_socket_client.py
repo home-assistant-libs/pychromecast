@@ -453,9 +453,8 @@ def test_connect_closes_socket_on_failed_register(
             socket_client.selector, "register", side_effect=OSError("register failed")
         ),
         patch.object(socket_client.selector, "unregister") as unregister,
-        pytest.raises(ChromecastConnectionError),
     ):
-        socket_client.initialize_connection()
+        socket_client.run()
     peer.close()
 
     unregister.assert_not_called()

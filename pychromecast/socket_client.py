@@ -63,9 +63,31 @@ CONNECTION_STATUS_FAILED_RESOLVE = "FAILED_RESOLVE"
 # The socket connection was lost and needs to be retried
 CONNECTION_STATUS_LOST = "LOST"
 
+# The connection failed or was lost
+_CONNECTION_ERRORS = (ChromecastConnectionError, NotConnected)
+
 SELECT_TIMEOUT = 5.0
 TIMEOUT_TIME = 30.0
 RETRY_TIME = 5.0
+
+
+def _connect_socket(host: str, port: int, timeout: float) -> ssl.SSLSocket:
+    """Connect a TLS socket to a Chromecast.
+
+    Raises ChromecastConnectionError if connecting fails.
+    """
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    context.check_hostname = False
+    context.verify_mode = ssl.CERT_NONE
+    try:
+        raw_socket = socket.create_connection((host, port), timeout)
+        try:
+            return context.wrap_socket(raw_socket)
+        except BaseException:
+            raw_socket.close()
+            raise
+    except OSError as exc:
+        raise ChromecastConnectionError(f"Failed to connect: {exc}") from exc
 
 
 def _dict_from_message_payload(message: CastMessage) -> dict:
@@ -330,17 +352,7 @@ class SocketClient(threading.Thread, CastStatusListener):
                         continue
 
                     self.logger.debug("Connecting")
-                    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-                    context.check_hostname = False
-                    context.verify_mode = ssl.CERT_NONE
-                    raw_socket = socket.create_connection(
-                        (self.host, self.port), self.timeout
-                    )
-                    try:
-                        self.socket = context.wrap_socket(raw_socket)
-                    except BaseException:
-                        raw_socket.close()
-                        raise
+                    self.socket = _connect_socket(self.host, self.port, self.timeout)
                     self.remote_selector_key = self.selector.register(
                         self.socket, selectors.EVENT_READ
                     )
@@ -363,10 +375,11 @@ class SocketClient(threading.Thread, CastStatusListener):
                         self.logger.info("Connection reestablished!")
                     return
 
-                # OSError raised if connecting to the socket fails, NotConnected raised
-                # if another thread tries - and fails - to send a message before the
-                # calls to receiver_controller and heartbeat_controller.
-                except OSError, NotConnected:
+                # ChromecastConnectionError raised if connecting to the socket fails,
+                # NotConnected raised if another thread tries - and fails - to send a
+                # message before the calls to receiver_controller and
+                # heartbeat_controller.
+                except _CONNECTION_ERRORS:
                     self.connecting = True
                     self._close_socket()
                     if self.stop.is_set():
@@ -521,11 +534,7 @@ class SocketClient(threading.Thread, CastStatusListener):
             except PyChromecastStopped:
                 return
 
-            except (
-                ChromecastConnectionClosed,
-                ChromecastConnectionError,
-                NotConnected,
-            ) as exc:
+            except _CONNECTION_ERRORS as exc:
                 self.logger.debug("%s, reconnecting", exc)
 
             finally:
