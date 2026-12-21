@@ -594,10 +594,7 @@ class SocketClient(threading.Thread, CastStatusListener):
             if REQUEST_ID in data and (
                 callback_function := self._request_callbacks.pop(data[REQUEST_ID], None)
             ):
-                try:
-                    callback_function(True, data)
-                except Exception:  # pylint: disable=broad-except
-                    self.logger.exception("Unhandled exception in callback function")
+                callback_function(True, data)
 
     def _connection_lost(self) -> None:
         """Tear down a lost connection, and report it."""
