@@ -63,9 +63,6 @@ CONNECTION_STATUS_FAILED_RESOLVE = "FAILED_RESOLVE"
 # The socket connection was lost and needs to be retried
 CONNECTION_STATUS_LOST = "LOST"
 
-# The connection failed or was lost
-_CONNECTION_ERRORS = (ChromecastConnectionError, NotConnected)
-
 SELECT_TIMEOUT = 5.0
 TIMEOUT_TIME = 30.0
 RETRY_TIME = 5.0
@@ -375,11 +372,9 @@ class SocketClient(threading.Thread, CastStatusListener):
                         self.logger.info("Connection reestablished!")
                     return
 
-                # ChromecastConnectionError raised if connecting to the socket fails,
-                # NotConnected raised if another thread tries - and fails - to send a
-                # message before the calls to receiver_controller and
-                # heartbeat_controller.
-                except _CONNECTION_ERRORS:
+                # Connecting the socket failed, or writing to it failed while setting
+                # up the connection
+                except ChromecastConnectionError:
                     self.connecting = True
                     self._close_socket()
                     if self.stop.is_set():
@@ -534,7 +529,7 @@ class SocketClient(threading.Thread, CastStatusListener):
             except PyChromecastStopped:
                 return
 
-            except _CONNECTION_ERRORS as exc:
+            except ChromecastConnectionError as exc:
                 self.logger.debug("%s, reconnecting", exc)
 
             finally:
