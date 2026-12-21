@@ -585,14 +585,19 @@ class SocketClient(threading.Thread, CastStatusListener):
         # Senders fail fast instead of writing to the lost socket
         self.connecting = True
         self.receiver_controller.disconnected()
-        # disconnect_channel removes the channel from the list
-        for channel in list(self._open_channels):
-            self.disconnect_channel(channel)
+        self._close_connection()
         self._report_connection_status(
             ConnectionStatus(
                 CONNECTION_STATUS_LOST, NetworkAddress(self.host, self.port), None
             )
         )
+
+    def _close_connection(self) -> None:
+        """Close the channels and the socket, and fail pending requests."""
+        # disconnect_channel removes the channel from the list
+        for channel in list(self._open_channels):
+            self.disconnect_channel(channel)
+
         with self._socket_lock:
             self._close_socket()
 
@@ -601,6 +606,7 @@ class SocketClient(threading.Thread, CastStatusListener):
             self._request_id = 0
             self._request_callbacks = {}
             self._open_channels = []
+            self.connecting = True
 
         # Make sure nobody is blocking.
         for callback_function in callbacks:
@@ -650,12 +656,7 @@ class SocketClient(threading.Thread, CastStatusListener):
     def _cleanup(self) -> None:
         """Cleanup open channels and handlers"""
         self.stop.set()
-        # disconnect_channel removes the channel from the list
-        for channel in list(self._open_channels):
-            try:
-                self.disconnect_channel(channel)
-            except Exception:  # pylint: disable=broad-except
-                pass
+        self._close_connection()
 
         for handlers in self._handlers.values():
             for handler in set(handlers):
@@ -664,10 +665,6 @@ class SocketClient(threading.Thread, CastStatusListener):
                 except Exception:  # pylint: disable=broad-except
                     pass
 
-        try:
-            self._close_socket()
-        except Exception:  # pylint: disable=broad-except
-            self.logger.exception("_cleanup")
         self._report_connection_status(
             ConnectionStatus(
                 CONNECTION_STATUS_DISCONNECTED,
@@ -679,8 +676,6 @@ class SocketClient(threading.Thread, CastStatusListener):
         self.socketpair[0].close()
         self.socketpair[1].close()
         self.selector.close()
-
-        self.connecting = True
 
     def _report_connection_status(self, status: ConnectionStatus) -> None:
         """Report a change in the connection status to any listeners"""

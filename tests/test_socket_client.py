@@ -463,6 +463,18 @@ def test_connect_closes_socket_on_failed_register(
     assert socket_client.remote_selector_key is None
 
 
+def test_cleanup_fails_pending_requests(socket_client: SocketClient) -> None:
+    """Test a pending request fails when the client stops, without the lock."""
+    FakeSocket(socket_client)
+    callback, locked = _callback(socket_client)
+    socket_client._request_callbacks[1] = callback  # pylint: disable=protected-access
+
+    socket_client._cleanup()  # pylint: disable=protected-access
+
+    callback.assert_called_once_with(False, None)
+    assert locked == [False]
+
+
 def test_cleanup_closes_socket(socket_client: SocketClient) -> None:
     """Test the socket is closed and unregistered when cleaning up."""
     sock = FakeSocket(socket_client)
