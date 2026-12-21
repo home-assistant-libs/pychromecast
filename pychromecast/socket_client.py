@@ -68,6 +68,19 @@ TIMEOUT_TIME = 30.0
 RETRY_TIME = 5.0
 
 
+def _connect_socket(host: str, port: int, timeout: float) -> ssl.SSLSocket:
+    """Connect a TLS socket to a Chromecast."""
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    context.check_hostname = False
+    context.verify_mode = ssl.CERT_NONE
+    raw_socket = socket.create_connection((host, port), timeout)
+    try:
+        return context.wrap_socket(raw_socket)
+    except BaseException:
+        raw_socket.close()
+        raise
+
+
 def _dict_from_message_payload(message: CastMessage) -> dict:
     """Parses a PB2 message as a JSON dict."""
     try:
@@ -349,17 +362,7 @@ class SocketClient(threading.Thread, CastStatusListener):
                         continue
 
                     self.logger.debug("Connecting")
-                    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-                    context.check_hostname = False
-                    context.verify_mode = ssl.CERT_NONE
-                    raw_socket = socket.create_connection(
-                        (self.host, self.port), self.timeout
-                    )
-                    try:
-                        self.socket = context.wrap_socket(raw_socket)
-                    except BaseException:
-                        raw_socket.close()
-                        raise
+                    self.socket = _connect_socket(self.host, self.port, self.timeout)
                     self.remote_selector_key = self.selector.register(
                         self.socket, selectors.EVENT_READ
                     )
