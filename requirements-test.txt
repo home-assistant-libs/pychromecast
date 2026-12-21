@@ -6,7 +6,7 @@ pylint==4.2.0
 pytest==9.2.0
 rstcheck==6.3.1
 types-beautifulsoup4==4.12.0.20250516
-types-html5lib==1.1.11.20260518
+types-html5lib==1.1.11.20261218
 types-protobuf==7.35.1.20261122
 types-requests==2.33.0.20261030
 yle-dl==20261106
