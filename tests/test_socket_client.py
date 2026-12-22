@@ -1,6 +1,7 @@
 """Tests for pychromecast.socket_client."""
 
 from collections.abc import Generator
+import errno
 import logging
 import selectors
 import socket
@@ -144,6 +145,19 @@ def socket_client_fixture() -> Generator[SocketClient]:
     client.selector.close()
 
 
+def _run_once_with_read_error(socket_client: SocketClient, error: OSError) -> int:
+    """Run one socket-client iteration with a read error."""
+    FakeSocket(socket_client)
+    assert socket_client.remote_selector_key is not None
+    ready = [(socket_client.remote_selector_key, selectors.EVENT_READ)]
+    with (
+        patch.object(socket_client, "_check_connection", return_value=True),
+        patch.object(socket_client.selector, "select", return_value=ready),
+        patch.object(socket_client, "_read_messages", side_effect=error),
+    ):
+        return socket_client._run_once()  # pylint: disable=protected-access
+
+
 def test_send_holds_socket_lock(socket_client: SocketClient) -> None:
     """Test sends hold the socket lock, an SSLSocket is not thread safe."""
     sock = FakeSocket(socket_client)
@@ -255,6 +269,79 @@ def test_read_connection_closed(socket_client: SocketClient) -> None:
     with pytest.raises(ChromecastConnectionClosed):
         socket_client._read_messages()  # pylint: disable=protected-access
     assert sock.timeout == socket_client.timeout
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        ConnectionResetError(errno.ECONNRESET, "connection reset"),
+        ConnectionAbortedError(errno.ECONNABORTED, "connection aborted"),
+        BrokenPipeError(errno.EPIPE, "broken pipe"),
+        OSError(errno.ENOTCONN, "not connected"),
+    ],
+)
+def test_expected_socket_read_error_reconnects_without_error_logging(
+    socket_client: SocketClient,
+    caplog: pytest.LogCaptureFixture,
+    error: OSError,
+) -> None:
+    """Expected peer disconnects trigger reconnect without ERROR logging."""
+    with caplog.at_level(logging.DEBUG, logger="pychromecast.socket_client"):
+        assert _run_once_with_read_error(socket_client, error) == 0
+
+    assert socket_client._force_recon  # pylint: disable=protected-access
+    assert not [record for record in caplog.records if record.levelno >= logging.ERROR]
+
+
+def test_tls_eof_triggers_automatic_reconnect(
+    socket_client: SocketClient, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A TLS EOF is treated as a disconnect and schedules reconnection."""
+    error = ssl.SSLError(ssl.SSL_ERROR_EOF, "EOF")
+    with caplog.at_level(logging.DEBUG, logger="pychromecast.socket_client"):
+        assert _run_once_with_read_error(socket_client, error) == 0
+
+    assert socket_client._force_recon  # pylint: disable=protected-access
+    assert not [record for record in caplog.records if record.levelno >= logging.ERROR]
+    assert any(
+        "TLS connection was closed by remote" in record.getMessage()
+        for record in caplog.records
+    )
+
+    with (
+        patch.object(socket_client.receiver_controller, "disconnected") as disconnected,
+        patch.object(socket_client, "_report_connection_status") as report_status,
+        patch.object(socket_client, "initialize_connection") as initialize_connection,
+    ):
+        assert not socket_client._check_connection()  # pylint: disable=protected-access
+
+    disconnected.assert_called_once_with()
+    report_status.assert_called_once()
+    initialize_connection.assert_called_once_with()
+
+
+def test_unexpected_socket_read_error_remains_error(
+    socket_client: SocketClient, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Unexpected socket read errors remain visible at ERROR level."""
+    error = OSError(errno.EIO, "unexpected I/O error")
+    with caplog.at_level(logging.DEBUG, logger="pychromecast.socket_client"):
+        assert _run_once_with_read_error(socket_client, error) == 0
+
+    assert socket_client._force_recon  # pylint: disable=protected-access
+    assert any(
+        record.levelno == logging.ERROR
+        and "Error reading from socket" in record.getMessage()
+        for record in caplog.records
+    )
+
+
+def test_unexpected_tls_error_is_raised(socket_client: SocketClient) -> None:
+    """Unexpected TLS failures keep the existing worker error path."""
+    error = ssl.SSLError(ssl.SSL_ERROR_SSL, "unexpected TLS error")
+
+    with pytest.raises(ssl.SSLError):
+        _run_once_with_read_error(socket_client, error)
 
 
 def test_channel_not_open_when_connecting(socket_client: SocketClient) -> None:

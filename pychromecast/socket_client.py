@@ -9,6 +9,7 @@ Without him this would not have been possible.
 # pylint: disable=too-many-lines
 
 import abc
+import errno
 import json
 import logging
 import selectors
@@ -66,6 +67,11 @@ CONNECTION_STATUS_LOST = "LOST"
 SELECT_TIMEOUT = 5.0
 TIMEOUT_TIME = 30.0
 RETRY_TIME = 5.0
+
+# ECONNRESET is handled separately as ConnectionResetError below.
+EXPECTED_DISCONNECT_ERRNOS = frozenset(
+    (errno.ECONNABORTED, errno.ENOTCONN, errno.EPIPE)
+)
 
 
 def _dict_from_message_payload(message: CastMessage) -> dict:
@@ -584,16 +590,23 @@ class SocketClient(threading.Thread, CastStatusListener):
             try:
                 messages = self._read_messages()
             except ssl.SSLError as exc:
-                if exc.errno == ssl.SSL_ERROR_EOF:
-                    if self.stop.is_set():
-                        return 1
-                raise
+                if exc.errno != ssl.SSL_ERROR_EOF:
+                    raise
+                if self.stop.is_set():
+                    return 1
+                self._force_recon = True
+                self.logger.debug("TLS connection was closed by remote: %s", exc)
             except (ChromecastConnectionClosed, ConnectionResetError) as exc:
                 self._force_recon = True
                 self.logger.debug("%s", exc)
             except OSError as exc:
                 self._force_recon = True
-                self.logger.error("Error reading from socket: %s", exc)
+                log = (
+                    self.logger.debug
+                    if exc.errno in EXPECTED_DISCONNECT_ERRNOS
+                    else self.logger.error
+                )
+                log("Error reading from socket: %s", exc)
 
         if self.wakeup_selector_key in can_read:
             # Clear the socket's buffer
