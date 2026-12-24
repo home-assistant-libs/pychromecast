@@ -29,9 +29,7 @@ if not sys.warnoptions:
 CAST_NAME = "Kitchen speaker"
 
 # Change to an audio or video url
-MEDIA_URL = (
-    "http://commondatastorage.googleapis.com/gtv-videos-bucket/sample/BigBuckBunny.mp4"
-)
+MEDIA_URL = "https://loremfile.dev/mp4/50mb.mp4"
 MEDIA_TYPE = "video/mp4"
 
 parser = argparse.ArgumentParser(
