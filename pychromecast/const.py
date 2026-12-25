@@ -83,6 +83,7 @@ CAST_TYPES = {
     "lg s90q soundbar": (CAST_TYPE_AUDIO, MF_LG),
     "lg wk7 thinq speaker": (CAST_TYPE_AUDIO, MF_LG),
     "marshall stanmore ii": (CAST_TYPE_AUDIO, MF_MARSHALL),
+    "mibox3": (CAST_TYPE_CHROMECAST, MF_XIAOMI),
     "mitv-mssp2": (CAST_TYPE_CHROMECAST, MF_XIAOMI),
     "oled65c37la": (CAST_TYPE_CHROMECAST, MF_LG),
     "onkyo tx-nr5100": (CAST_TYPE_AUDIO, MF_ONKYO),

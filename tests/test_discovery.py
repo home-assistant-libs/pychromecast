@@ -86,6 +86,7 @@ def test_mdns_parses_device_capabilities(
         # A known model decides over the capabilities
         (8009, b"Chromecast Audio", b"5", CAST_TYPE_AUDIO, "Google Inc."),
         (8009, b"Onkyo TX-NR5100", None, CAST_TYPE_AUDIO, "Onkyo"),
+        (8009, b"MIBOX3", None, CAST_TYPE_CHROMECAST, "Xiaomi"),
         # Another port is a group
         (32000, b"Google Cast Group", b"5", CAST_TYPE_GROUP, "Google Inc."),
     ],
