@@ -162,7 +162,12 @@ def get_listed_chromecasts(
     discover_complete = Event()
 
     zconf = zeroconf_instance or create_zeroconf()
-    browser = CastBrowser(SimpleCastListener(add_callback), zconf, known_hosts)
+    browser = CastBrowser(
+        SimpleCastListener(add_callback),
+        zconf,
+        known_hosts,
+        owns_zeroconf=zeroconf_instance is None,
+    )
     browser.start_discovery()
 
     # Wait for the timeout or found all wanted devices
@@ -237,7 +242,12 @@ def get_chromecasts(  # pylint: disable=too-many-locals
     if blocking:
         # Thread blocking chromecast discovery
         zconf = zeroconf_instance or create_zeroconf()
-        browser = CastBrowser(SimpleCastListener(), zconf, known_hosts)
+        browser = CastBrowser(
+            SimpleCastListener(),
+            zconf,
+            known_hosts,
+            owns_zeroconf=zeroconf_instance is None,
+        )
         browser.start_discovery()
         threading.Event().wait(DISCOVER_TIMEOUT)
         devices = list(browser.devices.values())
@@ -284,7 +294,12 @@ def get_chromecasts(  # pylint: disable=too-many-locals
             pass
 
     zconf = zeroconf_instance or create_zeroconf()
-    browser = CastBrowser(SimpleCastListener(add_callback), zconf, known_hosts)
+    browser = CastBrowser(
+        SimpleCastListener(add_callback),
+        zconf,
+        known_hosts,
+        owns_zeroconf=zeroconf_instance is None,
+    )
     browser.start_discovery()
     return browser
 
