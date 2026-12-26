@@ -474,9 +474,10 @@ class SocketClient(threading.Thread, CastStatusListener):
         if new_channel and self.destination_id is not None:
             self.disconnect_channel(self.destination_id)
 
-        self.app_namespaces = status.namespaces
         self.destination_id = status.transport_id
         self.session_id = status.session_id
+        # Set last, a controller which is active has to know where to send
+        self.app_namespaces = status.namespaces
 
         if new_channel and self.destination_id is not None:
             # App quirk: If the Audible app is running, wait 1s after receiving cast status
