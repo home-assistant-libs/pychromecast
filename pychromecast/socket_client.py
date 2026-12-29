@@ -68,6 +68,25 @@ TIMEOUT_TIME = 30.0
 RETRY_TIME = 5.0
 
 
+def _connect_socket(host: str, port: int, timeout: float) -> ssl.SSLSocket:
+    """Connect a TLS socket to a Chromecast.
+
+    Raises ChromecastConnectionError if connecting fails.
+    """
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    context.check_hostname = False
+    context.verify_mode = ssl.CERT_NONE
+    try:
+        raw_socket = socket.create_connection((host, port), timeout)
+        try:
+            return context.wrap_socket(raw_socket)
+        except BaseException:
+            raw_socket.close()
+            raise
+    except OSError as exc:
+        raise ChromecastConnectionError(f"Failed to connect: {exc}") from exc
+
+
 def _dict_from_message_payload(message: CastMessage) -> dict:
     """Parses a PB2 message as a JSON dict."""
     try:
@@ -198,8 +217,6 @@ class SocketClient(threading.Thread, CastStatusListener):
 
         self.logger = _SocketClientLogger(logging.getLogger(__name__), self)
 
-        self._force_recon = False
-
         self.cast_type = cast_type
         self.fn: str | None = None  # pylint:disable=invalid-name
         self.tries = tries
@@ -257,27 +274,6 @@ class SocketClient(threading.Thread, CastStatusListener):
         """Initialize a socket to a Chromecast, retrying as necessary."""
         tries = self.tries
 
-        with self._socket_lock:
-            self._close_socket()
-
-            callbacks = list(self._request_callbacks.values())
-            self._recv_buffer = b""
-            self._request_id = 0
-            self._request_callbacks = {}
-            self._open_channels = []
-            self.connecting = True
-
-        # Make sure nobody is blocking.
-        for callback_function in callbacks:
-            try:
-                callback_function(False, None)
-            except Exception:  # pylint: disable=broad-except
-                self.logger.exception("Unhandled exception in callback function")
-
-        self.app_namespaces = []
-        self.destination_id = None
-        self.session_id = None
-
         retry_log_fun = self.logger.info
 
         # Dict keeping track of individual retry delay for each named service
@@ -293,7 +289,7 @@ class SocketClient(threading.Thread, CastStatusListener):
             retry["delay"] = min(retry["delay"] * 2, 300)
             retries[service] = retry
 
-        while not self.stop.is_set() and (tries is None or tries > 0):
+        while tries is None or tries > 0:
             # Prune retries dict
             retries = {
                 key: retries[key]
@@ -302,6 +298,8 @@ class SocketClient(threading.Thread, CastStatusListener):
             }
 
             for service in self.services.copy():
+                if self.stop.is_set():
+                    raise PyChromecastStopped("Socket client's thread is stopped.")
                 now = time.time()
                 retry = retries.get(
                     service, {"delay": self.retry_wait, "next_retry": now}
@@ -349,22 +347,11 @@ class SocketClient(threading.Thread, CastStatusListener):
                         continue
 
                     self.logger.debug("Connecting")
-                    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-                    context.check_hostname = False
-                    context.verify_mode = ssl.CERT_NONE
-                    raw_socket = socket.create_connection(
-                        (self.host, self.port), self.timeout
-                    )
-                    try:
-                        self.socket = context.wrap_socket(raw_socket)
-                    except BaseException:
-                        raw_socket.close()
-                        raise
+                    self.socket = _connect_socket(self.host, self.port, self.timeout)
                     self.remote_selector_key = self.selector.register(
                         self.socket, selectors.EVENT_READ
                     )
                     self.connecting = False
-                    self._force_recon = False
                     self._report_connection_status(
                         ConnectionStatus(
                             CONNECTION_STATUS_CONNECTED,
@@ -383,18 +370,15 @@ class SocketClient(threading.Thread, CastStatusListener):
                         self.logger.info("Connection reestablished!")
                     return
 
-                # OSError raised if connecting to the socket fails, NotConnected raised
-                # if another thread tries - and fails - to send a message before the
-                # calls to receiver_controller and heartbeat_controller.
-                except (OSError, NotConnected) as err:
+                # Connecting the socket failed, or writing to it failed while setting
+                # up the connection
+                except ChromecastConnectionError:
                     self.connecting = True
                     self._close_socket()
                     if self.stop.is_set():
-                        self.logger.debug(
-                            "Failed to connect: %s. aborting due to stop signal.", err
-                        )
-                        raise ChromecastConnectionError("Failed to connect") from err
-
+                        raise PyChromecastStopped(
+                            "Socket client's thread is stopped."
+                        ) from None
                     self._report_connection_status(
                         ConnectionStatus(
                             CONNECTION_STATUS_FAILED,
@@ -417,12 +401,12 @@ class SocketClient(threading.Thread, CastStatusListener):
                     self.retry_wait,
                     self.services,
                 )
-                time.sleep(self.retry_wait)
+                if self.stop.wait(self.retry_wait):
+                    raise PyChromecastStopped("Socket client's thread is stopped.")
 
             if tries:
                 tries -= 1
 
-        self.stop.set()
         self.logger.debug("Failed to connect. No retries.")
         raise ChromecastConnectionError("Failed to connect")
 
@@ -478,7 +462,7 @@ class SocketClient(threading.Thread, CastStatusListener):
         self.destination_id = status.transport_id
         self.session_id = status.session_id
 
-        if new_channel and self.destination_id is not None:
+        if new_channel and self.destination_id is not None and not self.stop.is_set():
             # App quirk: If the Audible app is running, wait 1s after receiving cast status
             # before connecting to the media player channel. This is a workaround for
             # https://github.com/home-assistant-libs/pychromecast/issues/738
@@ -520,91 +504,70 @@ class SocketClient(threading.Thread, CastStatusListener):
         """
         return self.stop.is_set()
 
-    def run(self) -> None:
-        """Connect to the cast and start polling the socket."""
-        try:
-            self.initialize_connection()
-        except ChromecastConnectionError:
-            self._report_connection_status(
-                ConnectionStatus(
-                    CONNECTION_STATUS_DISCONNECTED,
-                    NetworkAddress(self.host, self.port),
-                    None,
-                )
-            )
-            return
-
-        self.heartbeat_controller.reset()
+    def _run(self) -> None:
+        """Connect and poll the socket, and reconnect when lost, until stopped."""
         self.logger.debug("Thread started...")
         while not self.stop.is_set():
             try:
-                if self._run_once() == 1:
-                    break
-            except PyChromecastStopped:
-                break
-            except Exception:  # pylint: disable=broad-except
-                self._force_recon = True
-                self.logger.exception(
-                    "Unhandled exception in worker thread, attempting reconnect"
+                self.initialize_connection()
+            except ChromecastConnectionError:
+                self.logger.debug(
+                    "Connection error to host closing down",
+                    exc_info=True,
                 )
+                return
 
-        self.logger.debug("Thread done...")
-        # Clean up
-        self._cleanup()
+            except PyChromecastStopped:
+                return
 
-    def _run_once(self) -> int:
-        """Receive from the socket and handle data."""
-        # pylint: disable=too-many-branches, too-many-statements, too-many-return-statements
+            try:
+                while not self.stop.is_set():
+                    self._run_once()
 
+            except PyChromecastStopped:
+                return
+
+            except ChromecastConnectionError as exc:
+                self.logger.debug("%s, reconnecting", exc)
+
+            finally:
+                self._connection_lost()
+
+    def run(self) -> None:
+        """Connect to the cast and start polling the socket."""
         try:
-            if not self._check_connection():
-                return 0
-        except ChromecastConnectionError:
-            return 1
+            self._run()
+        except Exception:  # pylint: disable=broad-except
+            self.logger.exception("Unhandled exception in worker thread, stopping")
+        finally:
+            self._cleanup()
+            self.logger.debug("Thread done...")
 
-        # A connection has been established at this point by self._check_connection
+    def _run_once(self) -> None:
+        """Receive from the socket and handle data."""
+        if self.heartbeat_controller.is_expired():
+            raise ChromecastConnectionError("Heartbeat timeout")
+
         assert self.socket is not None
 
         # Poll the socket and the socketpair, with a timeout of SELECT_TIMEOUT
-        # The timeout ensures we call _check_connection often enough to avoid
+        # The timeout ensures we check the heartbeat often enough to avoid
         # the HeartbeatController from detecting a timeout
         # The socketpair allow us to be interrupted on shutdown without waiting
         # for the SELECT_TIMEOUT timout to expire
-        try:
-            ready = self.selector.select(SELECT_TIMEOUT)
-        except (ValueError, OSError) as exc:
-            self.logger.error("Error in select call: %s", exc)
-            self._force_recon = True
-            return 0
+        ready = self.selector.select(SELECT_TIMEOUT)
 
         can_read = {key for key, _ in ready}
         # read messages from chromecast
         messages: list[CastMessage] = []
-        if self.remote_selector_key in can_read and not self._force_recon:
-            try:
-                messages = self._read_messages()
-            except ssl.SSLError as exc:
-                if exc.errno == ssl.SSL_ERROR_EOF:
-                    if self.stop.is_set():
-                        return 1
-                raise
-            except (ChromecastConnectionClosed, ConnectionResetError) as exc:
-                self._force_recon = True
-                self.logger.debug("%s", exc)
-            except OSError as exc:
-                self._force_recon = True
-                self.logger.error("Error reading from socket: %s", exc)
+        if self.remote_selector_key in can_read:
+            messages = self._read_messages()
 
         if self.wakeup_selector_key in can_read:
             # Clear the socket's buffer
             self.socketpair[0].recv(128)
 
         for message in messages:
-            # If we are stopped after receiving a message we skip the message
-            # and tear down the connection
-            if self.stop.is_set():
-                return 1
-
             # See if any handlers will accept this message
             data = _dict_from_message_payload(message)
             self._route_message(message, data)
@@ -615,44 +578,46 @@ class SocketClient(threading.Thread, CastStatusListener):
             ):
                 callback_function(True, data)
 
+    def _connection_lost(self) -> None:
+        """Tear down a lost connection, and report it."""
         if self.stop.is_set():
-            return 1
-
-        return 0
-
-    def _check_connection(self) -> bool:
-        """
-        Checks if the connection is active, and if not reconnect
-
-        :return: True if the connection is active, False if the connection was
-                 reset.
-        """
-        # check if connection is expired
-        reset = False
-        if self._force_recon:
-            self.logger.debug("Forced reconnection")
-            reset = True
-
-        elif self.heartbeat_controller.is_expired():
-            self.logger.info("Heartbeat timeout, resetting connection")
-            reset = True
-
-        if reset:
-            self.receiver_controller.disconnected()
-            # disconnect_channel removes the channel from the list
-            for channel in list(self._open_channels):
-                self.disconnect_channel(channel)
-            self._report_connection_status(
-                ConnectionStatus(
-                    CONNECTION_STATUS_LOST, NetworkAddress(self.host, self.port), None
-                )
+            return
+        # Senders fail fast instead of writing to the lost socket
+        self.connecting = True
+        self.receiver_controller.disconnected()
+        self._close_connection()
+        self._report_connection_status(
+            ConnectionStatus(
+                CONNECTION_STATUS_LOST, NetworkAddress(self.host, self.port), None
             )
+        )
+
+    def _close_connection(self) -> None:
+        """Close the channels and the socket, and fail pending requests."""
+        # disconnect_channel removes the channel from the list
+        for channel in list(self._open_channels):
+            self.disconnect_channel(channel)
+
+        with self._socket_lock:
+            self._close_socket()
+
+            callbacks = list(self._request_callbacks.values())
+            self._recv_buffer = b""
+            self._request_id = 0
+            self._request_callbacks = {}
+            self._open_channels = []
+            self.connecting = True
+
+        # Make sure nobody is blocking.
+        for callback_function in callbacks:
             try:
-                self.initialize_connection()
-            except ChromecastConnectionError:
-                self.stop.set()
-            return False
-        return True
+                callback_function(False, None)
+            except Exception:  # pylint: disable=broad-except
+                self.logger.exception("Unhandled exception in callback function")
+
+        self.app_namespaces = []
+        self.destination_id = None
+        self.session_id = None
 
     def _route_message(self, message: CastMessage, data: dict) -> None:
         """Route message to any handlers on the message namespace"""
@@ -690,12 +655,8 @@ class SocketClient(threading.Thread, CastStatusListener):
 
     def _cleanup(self) -> None:
         """Cleanup open channels and handlers"""
-        # disconnect_channel removes the channel from the list
-        for channel in list(self._open_channels):
-            try:
-                self.disconnect_channel(channel)
-            except Exception:  # pylint: disable=broad-except
-                pass
+        self.stop.set()
+        self._close_connection()
 
         for handlers in self._handlers.values():
             for handler in set(handlers):
@@ -704,10 +665,6 @@ class SocketClient(threading.Thread, CastStatusListener):
                 except Exception:  # pylint: disable=broad-except
                     pass
 
-        try:
-            self._close_socket()
-        except Exception:  # pylint: disable=broad-except
-            self.logger.exception("_cleanup")
         self._report_connection_status(
             ConnectionStatus(
                 CONNECTION_STATUS_DISCONNECTED,
@@ -719,8 +676,6 @@ class SocketClient(threading.Thread, CastStatusListener):
         self.socketpair[0].close()
         self.socketpair[1].close()
         self.selector.close()
-
-        self.connecting = True
 
     def _report_connection_status(self, status: ConnectionStatus) -> None:
         """Report a change in the connection status to any listeners"""
@@ -766,6 +721,10 @@ class SocketClient(threading.Thread, CastStatusListener):
                 # The read is retried when TLS can write what it needs to, also
                 # waiting for reads would busy-loop while the socket is readable
                 events = selectors.EVENT_WRITE
+            except OSError as exc:
+                raise ChromecastConnectionError(
+                    f"Error reading from socket: {exc}"
+                ) from exc
             finally:
                 self.socket.settimeout(self.timeout)
 
@@ -880,7 +839,7 @@ class SocketClient(threading.Thread, CastStatusListener):
 
         if not force and self.stop.is_set():
             raise PyChromecastStopped("Socket client's thread is stopped.")
-        if self.connecting or self._force_recon:
+        if self.connecting:
             raise NotConnected(f"Chromecast {self.host}:{self.port} is connecting...")
 
         # We have a socket
@@ -893,8 +852,13 @@ class SocketClient(threading.Thread, CastStatusListener):
         except OSError as exc:
             if request_id is not None:
                 self._request_callbacks.pop(request_id, None)
-            self._force_recon = True
             self.logger.warning("Error writing to socket: %s", exc)
+            # A partial write breaks the stream, so the connection is closed
+            self.connecting = True
+            try:
+                self.socket.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
             return False
         return True
 

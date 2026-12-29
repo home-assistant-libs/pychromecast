@@ -11,7 +11,7 @@ class ChromecastConnectionError(PyChromecastError):
     """When a connection error occurs within PyChromecast."""
 
 
-class ChromecastConnectionClosed(PyChromecastError):
+class ChromecastConnectionClosed(ChromecastConnectionError):
     """When a connection was closed by remote device."""
 
 
@@ -22,7 +22,7 @@ class PyChromecastStopped(PyChromecastError):
     """
 
 
-class NotConnected(PyChromecastError):
+class NotConnected(ChromecastConnectionError):
     """
     Raised when a command is invoked while not connected to a Chromecast.
     """

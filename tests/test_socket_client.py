@@ -1,12 +1,14 @@
 """Tests for pychromecast.socket_client."""
 
 from collections.abc import Generator
+import copy
 import logging
 import selectors
 import socket
 import ssl
 from struct import pack, unpack
 import threading
+import time
 from unittest.mock import MagicMock, Mock, PropertyMock, patch
 
 import pytest
@@ -21,7 +23,14 @@ from pychromecast.generated.cast_channel_pb2 import (  # pylint: disable=no-name
     CastMessage,
 )
 from pychromecast.models import HostServiceInfo
-from pychromecast.socket_client import NS_CONNECTION, SocketClient, _SocketClientLogger
+from pychromecast.socket_client import (
+    CONNECTION_STATUS_CONNECTING,
+    CONNECTION_STATUS_DISCONNECTED,
+    CONNECTION_STATUS_LOST,
+    NS_CONNECTION,
+    SocketClient,
+    _SocketClientLogger,
+)
 
 
 def _lock_held(client: SocketClient) -> bool:
@@ -66,7 +75,7 @@ class FakeSocket:
     ) -> None:
         self._client = client
         # Each item is a TLS record or an error, then it would block
-        self.reads: list[bytes | ssl.SSLError] = [data] if data else []
+        self.reads: list[bytes | OSError] = [data] if data else []
         self._error = error
         self.locked: list[bool] = []
         self.sent: list[CastMessage] = []
@@ -94,6 +103,11 @@ class FakeSocket:
         """Record the timeout."""
         self.timeout = timeout
 
+    def shutdown(self, _how: int) -> None:
+        """Wake the selector, then read the end of the stream."""
+        self.reads.append(b"")
+        self._pair[1].send(b"x")
+
     def sendall(self, data: bytes) -> None:
         """Record a written message."""
         self.locked.append(_lock_held(self._client))
@@ -111,7 +125,7 @@ class FakeSocket:
         if not self.reads:
             raise ssl.SSLWantReadError
         record = self.reads.pop(0)
-        if isinstance(record, ssl.SSLError):
+        if isinstance(record, OSError):
             raise record
         chunk, rest = record[:bufsize], record[bufsize:]
         if rest:
@@ -374,7 +388,7 @@ def test_callback_write_error_runs_unlocked(socket_client: SocketClient) -> None
     callback.assert_called_once_with(False, None)
     assert locked == [False]
     assert not socket_client._request_callbacks  # pylint: disable=protected-access
-    assert socket_client._force_recon  # pylint: disable=protected-access
+    assert socket_client.connecting
 
 
 def test_connect_wraps_before_registering(socket_client: SocketClient) -> None:
@@ -439,15 +453,26 @@ def test_connect_closes_socket_on_failed_register(
             socket_client.selector, "register", side_effect=OSError("register failed")
         ),
         patch.object(socket_client.selector, "unregister") as unregister,
-        pytest.raises(ChromecastConnectionError),
     ):
-        socket_client.initialize_connection()
+        socket_client.run()
     peer.close()
 
     unregister.assert_not_called()
     assert tls_socket.fileno() == -1
     assert socket_client.socket is None
     assert socket_client.remote_selector_key is None
+
+
+def test_cleanup_fails_pending_requests(socket_client: SocketClient) -> None:
+    """Test a pending request fails when the client stops, without the lock."""
+    FakeSocket(socket_client)
+    callback, locked = _callback(socket_client)
+    socket_client._request_callbacks[1] = callback  # pylint: disable=protected-access
+
+    socket_client._cleanup()  # pylint: disable=protected-access
+
+    callback.assert_called_once_with(False, None)
+    assert locked == [False]
 
 
 def test_cleanup_closes_socket(socket_client: SocketClient) -> None:
@@ -491,7 +516,7 @@ def test_stopped_during_worker_does_not_log_exception() -> None:
     client.port = 8009
 
     client.stop = Mock()
-    client.stop.is_set.side_effect = [False, True, True]
+    client.stop.is_set.side_effect = [False, False, True]
     client._run_once = Mock(
         side_effect=PyChromecastStopped("Socket client's thread is stopped.")
     )
@@ -499,14 +524,79 @@ def test_stopped_during_worker_does_not_log_exception() -> None:
     client.heartbeat_controller = Mock()
     client.logger = Mock()
     client._cleanup = Mock()
-    client._force_recon = False
 
     client.run()
 
     client._run_once.assert_called_once()
     client.logger.exception.assert_not_called()
-    assert client._force_recon is False
     client._cleanup.assert_called_once()
+
+
+def test_failed_connection_stops_client(socket_client: SocketClient) -> None:
+    """Test a client which gave up connecting is stopped and reports it."""
+    listener = MagicMock()
+    socket_client.register_connection_listener(listener)
+    with patch.object(
+        socket_client,
+        "initialize_connection",
+        side_effect=ChromecastConnectionError("Failed to connect"),
+    ):
+        socket_client.run()
+
+    assert socket_client.is_stopped
+    listener.new_connection_status.assert_called_once()
+    assert (
+        listener.new_connection_status.call_args.args[0].status
+        == CONNECTION_STATUS_DISCONNECTED
+    )
+    with pytest.raises(PyChromecastStopped):
+        socket_client.send_message("receiver-0", "urn:x-cast:test", {"type": "TEST"})
+
+
+def test_unexpected_connection_error_cleans_up(socket_client: SocketClient) -> None:
+    """Test the client is stopped and reports it after an unexpected error."""
+    listener = MagicMock()
+    socket_client.register_connection_listener(listener)
+    with (
+        patch.object(
+            socket_client, "initialize_connection", side_effect=RuntimeError("boom")
+        ),
+        patch.object(socket_client.logger, "exception") as log_exception,
+    ):
+        socket_client.run()
+
+    log_exception.assert_called_once()
+    assert socket_client.is_stopped
+    listener.new_connection_status.assert_called_once()
+    assert (
+        listener.new_connection_status.call_args.args[0].status
+        == CONNECTION_STATUS_DISCONNECTED
+    )
+
+
+def test_unexpected_error_stops(socket_client: SocketClient) -> None:
+    """Test an unexpected error tears down the connection, then stops the client."""
+    FakeSocket(socket_client)
+    listener = MagicMock()
+    socket_client.register_connection_listener(listener)
+    callback = MagicMock()
+    socket_client._request_callbacks[1] = callback  # pylint: disable=protected-access
+
+    with (
+        patch.object(socket_client, "initialize_connection") as initialize_connection,
+        patch.object(
+            socket_client, "_run_once", side_effect=RuntimeError("Unexpected")
+        ),
+        patch.object(socket_client.logger, "exception") as log_exception,
+    ):
+        socket_client.run()
+
+    initialize_connection.assert_called_once()
+    log_exception.assert_called_once()
+    statuses = [c.args[0].status for c in listener.new_connection_status.mock_calls]
+    assert statuses == [CONNECTION_STATUS_LOST, CONNECTION_STATUS_DISCONNECTED]
+    callback.assert_called_once_with(False, None)
+    assert socket_client.is_stopped
 
 
 def test_stopped_exception_exits_worker() -> None:
@@ -518,7 +608,7 @@ def test_stopped_exception_exits_worker() -> None:
     client.port = 8009
 
     client.stop = Mock()
-    client.stop.is_set.side_effect = [False, False]
+    client.stop.is_set.side_effect = [False, False, True]
     client._run_once = Mock(
         side_effect=PyChromecastStopped("Socket client's thread is stopped.")
     )
@@ -526,13 +616,11 @@ def test_stopped_exception_exits_worker() -> None:
     client.heartbeat_controller = Mock()
     client.logger = Mock()
     client._cleanup = Mock()
-    client._force_recon = False
 
     client.run()
 
     client._run_once.assert_called_once()
     client.logger.exception.assert_not_called()
-    assert client._force_recon is False
     client._cleanup.assert_called_once()
 
 
@@ -670,3 +758,306 @@ def test_connection_retry_logging(
         and "Failed to connect. No retries." in record.getMessage()
         for record in caplog.records
     )
+
+
+def test_connection_retry_wait_interrupted_by_stop(
+    socket_client: SocketClient,
+) -> None:
+    """Test the wait between connection attempts ends when stopped."""
+    socket_client.tries = None
+    socket_client.retry_wait = 30
+
+    def stop(_timeout: float) -> bool:
+        socket_client.stop.set()
+        return True
+
+    with (
+        patch("socket.create_connection", side_effect=OSError("Connection refused")),
+        patch.object(socket_client.stop, "wait", side_effect=stop) as wait,
+        pytest.raises(PyChromecastStopped),
+    ):
+        socket_client.initialize_connection()
+
+    wait.assert_called_once_with(30)
+
+
+def test_connection_stopped_between_services(socket_client: SocketClient) -> None:
+    """Test no other service is tried once stopped."""
+    socket_client.services = {
+        HostServiceInfo("192.0.2.1", 8009),
+        HostServiceInfo("192.0.2.2", 8009),
+    }
+
+    def stop_and_fail(*_: object) -> None:
+        socket_client.stop.set()
+        raise OSError("Connection refused")
+
+    with (
+        patch("socket.create_connection", side_effect=stop_and_fail) as connect,
+        pytest.raises(PyChromecastStopped),
+    ):
+        socket_client.initialize_connection()
+
+    connect.assert_called_once()
+
+
+def test_connection_stopped_while_connecting(socket_client: SocketClient) -> None:
+    """Test a connection failing because of a stop isn't reported."""
+    listener = MagicMock()
+    socket_client.register_connection_listener(listener)
+
+    def stop_and_fail(*_: object) -> None:
+        socket_client.stop.set()
+        raise OSError("Connection aborted")
+
+    with (
+        patch("socket.create_connection", side_effect=stop_and_fail),
+        pytest.raises(PyChromecastStopped),
+    ):
+        socket_client.initialize_connection()
+
+    statuses = [c.args[0].status for c in listener.new_connection_status.mock_calls]
+    assert statuses == [CONNECTION_STATUS_CONNECTING]
+
+
+def test_connection_stopped_before_connecting(
+    socket_client: SocketClient, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Test a stopped client doesn't connect, or log a failure."""
+    socket_client.stop.set()
+
+    with (
+        patch("socket.create_connection") as connect,
+        caplog.at_level(logging.DEBUG, logger="pychromecast.socket_client"),
+        pytest.raises(PyChromecastStopped),
+    ):
+        socket_client.initialize_connection()
+
+    connect.assert_not_called()
+    assert all(record.levelno < logging.WARNING for record in caplog.records)
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        ConnectionResetError(104, "Connection reset by peer"),
+        TimeoutError(110, "Connection timed out"),
+        ssl.SSLError(1, "Bad record"),
+    ],
+)
+def test_read_error_logged_at_debug(
+    socket_client: SocketClient, caplog: pytest.LogCaptureFixture, error: OSError
+) -> None:
+    """Test an error reading the socket is logged at debug, and reconnects."""
+    sock = FakeSocket(socket_client)
+    sock.reads.append(error)
+    # Make the fake socket readable
+    sock._pair[1].send(b"x")  # pylint: disable=protected-access
+    socket_client.heartbeat_controller.reset()
+
+    with (
+        patch.object(
+            socket_client,
+            "initialize_connection",
+            side_effect=[None, PyChromecastStopped()],
+        ) as initialize_connection,
+        caplog.at_level(logging.DEBUG, logger="pychromecast.socket_client"),
+    ):
+        socket_client.run()
+
+    [logged] = [
+        record
+        for record in caplog.records
+        if "Error reading from socket" in record.getMessage()
+    ]
+    assert logged.levelno == logging.DEBUG
+    assert str(error) in logged.getMessage()
+    assert all(record.levelno < logging.INFO for record in caplog.records)
+    # Reconnected
+    assert initialize_connection.call_count == 2
+
+
+def test_stopped_while_handling_messages(socket_client: SocketClient) -> None:
+    """Test a stop while handling messages ends the worker after the messages."""
+    msgs = [_message('{"n": 1}'), _message('{"n": 2}')]
+    sock = FakeSocket(socket_client, b"".join(_frame(msg) for msg in msgs))
+    sock.timeout = 0
+    # Make the fake socket readable
+    sock._pair[1].send(b"x")  # pylint: disable=protected-access
+    received: list[dict] = []
+
+    def receive_message(_message: CastMessage, data: dict) -> bool:
+        received.append(data)
+        socket_client.disconnect()
+        return True
+
+    handler = MagicMock(namespace="urn:x-cast:test")
+    handler.receive_message.side_effect = receive_message
+    socket_client.register_handler(handler)
+
+    with patch.object(socket_client, "initialize_connection"):
+        socket_client.run()
+
+    assert received == [{"n": 1}, {"n": 2}]
+    assert socket_client.is_stopped
+
+
+RECEIVER_STATUS = {
+    "type": "RECEIVER_STATUS",
+    "status": {
+        "applications": [
+            {
+                "appId": "CC1AD845",
+                "displayName": "Default Media Receiver",
+                "namespaces": [{"name": "urn:x-cast:com.google.cast.media"}],
+                "sessionId": "session-1",
+                "statusText": "",
+                "transportId": "transport-1",
+            }
+        ],
+        "volume": {"level": 1.0, "muted": False},
+    },
+}
+
+
+@pytest.mark.parametrize("stopped", [False, True])
+def test_app_channel_not_opened_when_stopped(
+    socket_client: SocketClient, caplog: pytest.LogCaptureFixture, stopped: bool
+) -> None:
+    """Test a status announcing an app opens its channel, unless stopped."""
+    sock = FakeSocket(socket_client)
+    if stopped:
+        socket_client.stop.set()
+
+    with caplog.at_level(logging.DEBUG):
+        socket_client.receiver_controller.receive_message(
+            MagicMock(), copy.deepcopy(RECEIVER_STATUS)
+        )
+
+    assert socket_client.session_id == "session-1"
+    assert socket_client.destination_id == "transport-1"
+    connected = [
+        msg.destination_id for msg in sock.sent if msg.namespace == NS_CONNECTION
+    ]
+    assert connected == ([] if stopped else ["transport-1"])
+    assert all(record.levelno < logging.WARNING for record in caplog.records)
+
+
+@pytest.mark.parametrize("cause", ["heartbeat", "write"])
+def test_lost_connection_reconnects(
+    socket_client: SocketClient, caplog: pytest.LogCaptureFixture, cause: str
+) -> None:
+    """Test a lost connection is torn down and reported, then reconnected."""
+    sock = FakeSocket(socket_client)
+    socket_client.heartbeat_controller.reset()
+    listener = MagicMock()
+    socket_client.register_connection_listener(listener)
+    callback = MagicMock()
+    socket_client._request_callbacks[1] = callback  # pylint: disable=protected-access
+    calls = 0
+
+    def initialize_connection() -> None:
+        nonlocal calls
+        calls += 1
+        # Already connected the first time, stopped when reconnecting
+        if calls > 1:
+            raise PyChromecastStopped("Socket client's thread is stopped.")
+
+    def run_once() -> None:
+        if cause == "heartbeat":
+            with patch.object(
+                socket_client.heartbeat_controller, "is_expired", return_value=True
+            ):
+                run_once_real()
+        else:
+            sock._error = OSError("broken")  # pylint: disable=protected-access
+            socket_client.send_message("receiver-0", "urn:x-cast:test", {})
+            run_once_real()
+
+    run_once_real = socket_client._run_once  # pylint: disable=protected-access
+    with (
+        patch.object(
+            socket_client, "initialize_connection", side_effect=initialize_connection
+        ),
+        patch.object(socket_client, "_run_once", side_effect=run_once),
+        caplog.at_level(logging.DEBUG, logger="pychromecast.socket_client"),
+    ):
+        socket_client.run()
+
+    assert calls == 2
+    if cause == "heartbeat":
+        [logged] = [
+            record for record in caplog.records if "Heartbeat" in record.getMessage()
+        ]
+        assert logged.levelno == logging.DEBUG
+        assert logged.getMessage().endswith("Heartbeat timeout, reconnecting")
+    statuses = [c.args[0].status for c in listener.new_connection_status.mock_calls]
+    assert statuses == [CONNECTION_STATUS_LOST, CONNECTION_STATUS_DISCONNECTED]
+    callback.assert_called_once_with(False, None)
+    assert socket_client.socket is None
+
+
+def test_write_error_closes_connection(socket_client: SocketClient) -> None:
+    """Test a failed write closes the connection, and senders fail fast."""
+    FakeSocket(socket_client, error=socket.error("broken"))
+    socket_client._open_channels.append("receiver-0")  # pylint: disable=protected-access
+    socket_client.heartbeat_controller.reset()
+    # No ping is due
+    socket_client.heartbeat_controller.last_ping = time.time()
+
+    socket_client.send_message("receiver-0", "urn:x-cast:test", {})
+
+    with pytest.raises(NotConnected):
+        socket_client.send_message("receiver-0", "urn:x-cast:test", {})
+    with pytest.raises(ChromecastConnectionClosed):
+        socket_client._run_once()  # pylint: disable=protected-access
+
+
+def test_lost_connection_writes_nothing(socket_client: SocketClient) -> None:
+    """Test the channels of a lost connection are closed without writing."""
+    sock = FakeSocket(socket_client)
+    socket_client._open_channels.append("receiver-0")  # pylint: disable=protected-access
+
+    with (
+        patch.object(
+            socket_client,
+            "initialize_connection",
+            side_effect=[None, PyChromecastStopped()],
+        ),
+        patch.object(
+            socket_client,
+            "_run_once",
+            side_effect=ChromecastConnectionError("broken"),
+        ),
+    ):
+        socket_client.run()
+
+    assert not sock.sent
+
+
+def test_ping_after_write_error_reconnects(
+    socket_client: SocketClient, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Test a ping failing after a failed write is a lost connection."""
+    FakeSocket(socket_client, error=socket.error("broken"))
+    socket_client._open_channels.append("receiver-0")  # pylint: disable=protected-access
+    socket_client.heartbeat_controller.reset()
+    socket_client.send_message("receiver-0", "urn:x-cast:test", {})
+
+    with (
+        patch.object(
+            socket_client,
+            "initialize_connection",
+            side_effect=[None, PyChromecastStopped()],
+        ) as initialize_connection,
+        caplog.at_level(logging.DEBUG, logger="pychromecast"),
+    ):
+        socket_client.run()
+
+    assert any(
+        record.levelno == logging.DEBUG
+        and record.getMessage().endswith("is connecting..., reconnecting")
+        for record in caplog.records
+    )
+    assert all(record.levelno < logging.ERROR for record in caplog.records)
+    assert initialize_connection.call_count == 2

@@ -6,7 +6,7 @@ import time
 from . import BaseController
 
 from ..const import MESSAGE_TYPE, PLATFORM_DESTINATION_ID
-from ..error import ControllerNotRegistered, NotConnected, PyChromecastStopped
+from ..error import ControllerNotRegistered, PyChromecastStopped
 
 # pylint: disable-next=no-name-in-module
 from ..generated.cast_channel_pb2 import CastMessage
@@ -69,12 +69,7 @@ class HeartbeatController(BaseController):
             raise ControllerNotRegistered
 
         self.last_ping = time.time()
-        try:
-            self.send_message({MESSAGE_TYPE: TYPE_PING})
-        except NotConnected:
-            self._socket_client.logger.error(
-                "Chromecast is disconnected. Cannot ping until reconnected."
-            )
+        self.send_message({MESSAGE_TYPE: TYPE_PING})
 
     def reset(self) -> None:
         """Reset expired counter."""
