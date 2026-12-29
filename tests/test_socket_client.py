@@ -11,6 +11,8 @@ from unittest.mock import MagicMock, Mock, PropertyMock, patch
 
 import pytest
 
+from pychromecast.controllers.media import MediaStatus
+from pychromecast.controllers.receiver import CastStatus
 from pychromecast.error import (
     ChromecastConnectionClosed,
     ChromecastConnectionError,
@@ -21,7 +23,12 @@ from pychromecast.generated.cast_channel_pb2 import (  # pylint: disable=no-name
     CastMessage,
 )
 from pychromecast.models import HostServiceInfo
-from pychromecast.socket_client import NS_CONNECTION, SocketClient, _SocketClientLogger
+from pychromecast.socket_client import (
+    CONNECTION_STATUS_DISCONNECTED,
+    NS_CONNECTION,
+    SocketClient,
+    _SocketClientLogger,
+)
 
 
 def _lock_held(client: SocketClient) -> bool:
@@ -292,6 +299,114 @@ def test_cleanup_closes_all_channels(socket_client: SocketClient) -> None:
         for dest in ("receiver-0", "app-1", "app-2")
     ]
     assert not socket_client._open_channels  # pylint: disable=protected-access
+
+
+def test_cleanup_stopped_does_not_close_channels(
+    socket_client: SocketClient,
+) -> None:
+    """Test stopping closes the socket without sending CLOSE per channel."""
+    sock = FakeSocket(socket_client)
+    socket_client.send_message("receiver-0", "urn:x-cast:test", {"type": "TEST"})
+    socket_client.send_message("app-1", "urn:x-cast:test", {"type": "TEST"})
+    sock.sent.clear()
+    socket_client.stop.set()
+
+    socket_client._cleanup()  # pylint: disable=protected-access
+
+    assert sock.sent == []
+    assert not socket_client._open_channels  # pylint: disable=protected-access
+    assert socket_client.socket is None
+
+
+def test_stop_cleans_up_active_app_and_worker(socket_client: SocketClient) -> None:
+    """Test stopping an active app cleans up controllers and the worker."""
+    sock = FakeSocket(socket_client)
+    media_listener = MagicMock()
+    connection_listener = MagicMock()
+    socket_client.media_controller.register_status_listener(media_listener)
+    socket_client.register_connection_listener(connection_listener)
+    socket_client.new_cast_status(
+        CastStatus(
+            is_active_input=None,
+            is_stand_by=None,
+            volume_level=0.5,
+            volume_muted=False,
+            app_id="12F05308",
+            display_name="TuneIn Free",
+            namespaces=["urn:x-cast:com.google.cast.media"],
+            session_id="session-1",
+            transport_id="app-1",
+            status_text="",
+            icon_url=None,
+            volume_control_type="attenuation",
+        )
+    )
+    socket_client.receiver_controller.update_status()
+    assert set(socket_client._open_channels) == {  # pylint: disable=protected-access
+        "receiver-0",
+        "app-1",
+    }
+    sock.sent.clear()
+
+    loop_ready = threading.Event()
+    heartbeat_reset = socket_client.heartbeat_controller.reset
+
+    def reset_heartbeat() -> None:
+        heartbeat_reset()
+        loop_ready.set()
+
+    with (
+        patch.object(socket_client, "initialize_connection"),
+        patch.object(
+            socket_client.heartbeat_controller,
+            "reset",
+            side_effect=reset_heartbeat,
+        ),
+    ):
+        thread = threading.Thread(target=socket_client.run, daemon=True)
+        try:
+            thread.start()
+            assert loop_ready.wait(1)
+        finally:
+            socket_client.disconnect()
+            if thread.is_alive():
+                thread.join(1)
+
+    assert not thread.is_alive()
+    assert [msg for msg in sock.sent if msg.namespace == NS_CONNECTION] == []
+    assert not socket_client._open_channels  # pylint: disable=protected-access
+    assert socket_client.app_namespaces == []
+    assert socket_client.destination_id is None
+    assert socket_client.session_id is None
+    assert socket_client.socket is None
+    assert socket_client.media_controller._socket_client is None
+    assert socket_client.receiver_controller._socket_client is None
+    media_listener.new_media_status.assert_called_once()
+    assert isinstance(media_listener.new_media_status.call_args.args[0], MediaStatus)
+    connection_listener.new_connection_status.assert_called_once()
+    assert (
+        connection_listener.new_connection_status.call_args.args[0].status
+        == CONNECTION_STATUS_DISCONNECTED
+    )
+
+
+def test_disconnect_channel_skips_close_stopped_before_send(
+    socket_client: SocketClient, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Test a stop set while disconnecting does not send CLOSE or log an error."""
+    sock = FakeSocket(socket_client)
+    socket_client.send_message("app-1", "urn:x-cast:test", {"type": "TEST"})
+    sock.sent.clear()
+    socket_client.stop = Mock()
+    # First check allows the channel disconnect, second check is in send_message
+    socket_client.stop.is_set.side_effect = [False, True]
+
+    with caplog.at_level(logging.ERROR, logger="pychromecast.socket_client"):
+        socket_client.disconnect_channel("app-1")
+
+    assert sock.sent == []
+    assert not socket_client._open_channels  # pylint: disable=protected-access
+    assert not caplog.records
 
 
 def test_disconnect_channel_removed_while_waiting(socket_client: SocketClient) -> None:

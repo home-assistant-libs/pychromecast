@@ -999,18 +999,21 @@ class SocketClient(threading.Thread, CastStatusListener):
         with self._socket_lock:
             if destination_id not in self._open_channels:
                 return
-            try:
-                self.send_message(
-                    destination_id,
-                    NS_CONNECTION,
-                    {MESSAGE_TYPE: TYPE_CLOSE, "origin": {}},
-                    no_add_request_id=True,
-                    force=True,
-                )
-            except NotConnected:
-                pass
-            except Exception:  # pylint: disable=broad-except
-                self.logger.exception("Exception")
+            # Do not send CLOSE when the whole socket client is stopping. The
+            # socket is closed right after cleanup, and receiver apps can stop
+            # playback when their transport channel gets an explicit CLOSE.
+            if not self.stop.is_set():
+                try:
+                    self.send_message(
+                        destination_id,
+                        NS_CONNECTION,
+                        {MESSAGE_TYPE: TYPE_CLOSE, "origin": {}},
+                        no_add_request_id=True,
+                    )
+                except NotConnected, PyChromecastStopped:
+                    pass
+                except Exception:  # pylint: disable=broad-except
+                    self.logger.exception("Exception")
 
             self._open_channels.remove(destination_id)
 
