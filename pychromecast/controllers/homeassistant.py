@@ -82,13 +82,24 @@ class HomeAssistantController(BaseController):
         """Called when a channel has been openend that supports the
         namespace of this controller."""
         _LOGGER.debug("HomeAssistantController.channel_connected")
-        self.get_status()
+        # Request status without blocking the SocketClient reader thread,
+        # otherwise receive_message() cannot run to unblock _connect_hass().
+        self._send_connected_message(
+            {
+                "type": "get_status",
+                "hassUrl": self.hass_url,
+                "hassUUID": self.hass_uuid,
+            },
+            callback_function=None,
+            wait=False,
+        )
 
     def channel_disconnected(self) -> None:
         """Called when a channel is disconnected."""
         _LOGGER.debug("HomeAssistantController.channel_disconnected")
         self.status = None
         self._hass_connecting_event.set()
+        self._call_on_connect_callbacks(False)
 
     def receive_message(self, _message: CastMessage, data: dict) -> bool:
         """Called when a message is received."""
@@ -128,35 +139,39 @@ class HomeAssistantController(BaseController):
         while self._on_connect:
             self._on_connect.pop()(msg_sent, None)
 
-    def _connect_hass(self, callback_function: CallbackType) -> None:
+    def _connect_hass(
+        self, callback_function: CallbackType, *, wait: bool = True
+    ) -> None:
         """Connect to Home Assistant and call the provided callback."""
         _LOGGER.debug("HomeAssistantController._connect_hass")
         self._on_connect.append(callback_function)
 
-        if not self._hass_connecting_event.is_set():
+        if self._hass_connecting_event.is_set():
+            self._hass_connecting_event.clear()
+            try:
+                self.send_message(
+                    {
+                        "type": "connect",
+                        "refreshToken": self.refresh_token,
+                        "clientId": self.client_id,
+                        "hassUrl": self.hass_url,
+                        "hassUUID": self.hass_uuid,
+                    }
+                )
+            except Exception:  # pylint: disable=broad-except
+                _LOGGER.debug(
+                    "HomeAssistantController._connect_hass failed to send connect message"
+                )
+                self._hass_connecting_event.set()
+                self._call_on_connect_callbacks(False)
+                raise
+        else:
             _LOGGER.debug(
                 "HomeAssistantController._connect_hass _hass_connecting_event not set"
             )
-            return
 
-        self._hass_connecting_event.clear()
-        try:
-            self.send_message(
-                {
-                    "type": "connect",
-                    "refreshToken": self.refresh_token,
-                    "clientId": self.client_id,
-                    "hassUrl": self.hass_url,
-                    "hassUUID": self.hass_uuid,
-                }
-            )
-        except Exception:  # pylint: disable=broad-except
-            _LOGGER.debug(
-                "HomeAssistantController._connect_hass failed to send connect message"
-            )
-            self._hass_connecting_event.set()
-            self._call_on_connect_callbacks(False)
-            raise
+        if not wait:
+            return
 
         self._hass_connecting_event.wait(self.hass_connect_timeout)
         try:
@@ -204,7 +219,11 @@ class HomeAssistantController(BaseController):
         )
 
     def _send_connected_message(
-        self, data: dict[str, Any], callback_function: CallbackType | None
+        self,
+        data: dict[str, Any],
+        callback_function: CallbackType | None,
+        *,
+        wait: bool = True,
     ) -> None:
         """Send a message to a connected Home Assistant Cast"""
         _LOGGER.debug("HomeAssistantController._send_connected_message %s", data)
@@ -221,5 +240,6 @@ class HomeAssistantController(BaseController):
         self._connect_hass(
             chain_on_success(
                 partial(self.send_message_nocheck, data), callback_function
-            )
+            ),
+            wait=wait,
         )
